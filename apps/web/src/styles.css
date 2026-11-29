@@ -1,0 +1,176 @@
+@import "tailwindcss";
+
+/*
+ * ForgeOps design tokens.
+ * Neutral zinc surfaces, one restrained teal accent, semantic status colours.
+ * Light is the default; dark follows prefers-color-scheme unless the user picks a theme
+ * (html[data-theme="light" | "dark"]).
+ */
+:root {
+  color-scheme: light;
+  --c-bg: #f6f6f7;
+  --c-surface: #ffffff;
+  --c-surface-2: #f4f4f5;
+  --c-surface-3: #e9e9ec;
+  --c-border: #e4e4e7;
+  --c-border-strong: #d0d0d6;
+  --c-fg: #18181b;
+  --c-muted: #52525b;
+  --c-subtle: #71717a;
+  --c-accent: #0f766e;
+  --c-accent-hover: #115e59;
+  --c-accent-fg: #ffffff;
+  --c-accent-soft: #e6f4f2;
+  --c-success: #15803d;
+  --c-success-soft: #eaf6ee;
+  --c-warning: #a16207;
+  --c-warning-soft: #fdf5e1;
+  --c-danger: #b91c1c;
+  --c-danger-soft: #fdeceb;
+  --c-info: #1d4ed8;
+  --c-info-soft: #ebf1fe;
+  --c-focus: #0f766e;
+  --c-overlay: rgb(24 24 27 / 0.45);
+  --c-chart-other: #a1a1aa;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --c-bg: #0e0e10;
+    --c-surface: #161618;
+    --c-surface-2: #1d1d20;
+    --c-surface-3: #27272b;
+    --c-border: #2a2a2f;
+    --c-border-strong: #3a3a41;
+    --c-fg: #ececef;
+    --c-muted: #a1a1aa;
+    --c-subtle: #8b8b94;
+    --c-accent: #2fb5a5;
+    --c-accent-hover: #4cc7b8;
+    --c-accent-fg: #07211e;
+    --c-accent-soft: #10302c;
+    --c-success: #4ade80;
+    --c-success-soft: #12291a;
+    --c-warning: #fbbf24;
+    --c-warning-soft: #2e2410;
+    --c-danger: #f87171;
+    --c-danger-soft: #331617;
+    --c-info: #7aa2ff;
+    --c-info-soft: #16213a;
+    --c-focus: #2fb5a5;
+    --c-overlay: rgb(0 0 0 / 0.6);
+    --c-chart-other: #63636b;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --c-bg: #0e0e10;
+  --c-surface: #161618;
+  --c-surface-2: #1d1d20;
+  --c-surface-3: #27272b;
+  --c-border: #2a2a2f;
+  --c-border-strong: #3a3a41;
+  --c-fg: #ececef;
+  --c-muted: #a1a1aa;
+  --c-subtle: #8b8b94;
+  --c-accent: #2fb5a5;
+  --c-accent-hover: #4cc7b8;
+  --c-accent-fg: #07211e;
+  --c-accent-soft: #10302c;
+  --c-success: #4ade80;
+  --c-success-soft: #12291a;
+  --c-warning: #fbbf24;
+  --c-warning-soft: #2e2410;
+  --c-danger: #f87171;
+  --c-danger-soft: #331617;
+  --c-info: #7aa2ff;
+  --c-info-soft: #16213a;
+  --c-focus: #2fb5a5;
+  --c-overlay: rgb(0 0 0 / 0.6);
+  --c-chart-other: #63636b;
+}
+
+@theme inline {
+  --color-bg: var(--c-bg);
+  --color-surface: var(--c-surface);
+  --color-surface-2: var(--c-surface-2);
+  --color-surface-3: var(--c-surface-3);
+  --color-border: var(--c-border);
+  --color-border-strong: var(--c-border-strong);
+  --color-fg: var(--c-fg);
+  --color-muted: var(--c-muted);
+  --color-subtle: var(--c-subtle);
+  --color-accent: var(--c-accent);
+  --color-accent-hover: var(--c-accent-hover);
+  --color-accent-fg: var(--c-accent-fg);
+  --color-accent-soft: var(--c-accent-soft);
+  --color-success: var(--c-success);
+  --color-success-soft: var(--c-success-soft);
+  --color-warning: var(--c-warning);
+  --color-warning-soft: var(--c-warning-soft);
+  --color-danger: var(--c-danger);
+  --color-danger-soft: var(--c-danger-soft);
+  --color-info: var(--c-info);
+  --color-info-soft: var(--c-info-soft);
+  --color-overlay: var(--c-overlay);
+  --color-chart-other: var(--c-chart-other);
+
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "Cascadia Mono", "Segoe UI Mono", Menlo, Consolas, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+
+  --shadow-overlay: 0 8px 24px -6px rgb(0 0 0 / 0.18), 0 2px 6px -2px rgb(0 0 0 / 0.12);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: var(--c-bg);
+    color: var(--c-fg);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--c-focus);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
+  ::selection {
+    background: var(--c-accent-soft);
+  }
+  code,
+  kbd,
+  pre,
+  samp {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Small uppercase label used for section captions and table headers. */
+@utility eyebrow {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--c-subtle);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
