@@ -20,6 +20,7 @@ export default defineConfig({
     },
   },
   build: {
-    sourcemap: true,
+    // No public source maps in builds (security review INFO).
+    sourcemap: false,
   },
 });

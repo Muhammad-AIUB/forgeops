@@ -20,7 +20,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     body.requestId = requestId;
 
     if (body.statusCode >= 500) {
-      this.logger.error({ err: exception, requestId }, 'Unhandled error');
+      this.logger.error({ err: safeError(exception), requestId }, 'Unhandled error');
     }
     if (!res.headersSent) {
       res.status(body.statusCode).json(body);
@@ -71,4 +71,18 @@ export class HttpExceptionFilter implements ExceptionFilter {
 
 function isBodyParserError(e: unknown): e is { status: number; type: string } {
   return typeof e === 'object' && e !== null && 'type' in e && 'status' in e && typeof (e as { type: unknown }).type === 'string';
+}
+
+/**
+ * Log-safe view of an error (security review L1). Drizzle query errors embed the query parameters
+ * (password hashes, token hashes) in `message` and `params`; neither may reach the logs.
+ */
+export function safeError(err: unknown): { name: string; message: string; code?: string; stack?: string } {
+  if (!(err instanceof Error)) return { name: 'NonError', message: 'Non-error value thrown' };
+  const message = err.message.split('\nparams:')[0]!.slice(0, 500);
+  const cause = (err as { cause?: { code?: unknown } }).cause;
+  const ownCode = (err as unknown as { code?: unknown }).code;
+  const code = typeof ownCode === 'string' ? ownCode : typeof cause?.code === 'string' ? cause.code : undefined;
+  const stack = err.stack?.split('\n').filter((l) => l.trimStart().startsWith('at ')).slice(0, 10).join('\n');
+  return { name: err.name, message, ...(code ? { code } : {}), ...(stack ? { stack } : {}) };
 }

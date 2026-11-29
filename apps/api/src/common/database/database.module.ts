@@ -23,7 +23,7 @@ export function createDatabase(pool: Pool): Database {
       provide: PG_POOL,
       inject: [APP_CONFIG],
       useFactory: (config: AppConfig) =>
-        new Pool({ connectionString: config.DATABASE_URL, max: config.DATABASE_POOL_MAX, application_name: 'forgeops-api' }),
+        new Pool({ connectionString: config.DATABASE_URL, max: config.DATABASE_POOL_MAX, application_name: 'forgeops-api', connectionTimeoutMillis: 5_000 }),
     },
     { provide: DRIZZLE, inject: [PG_POOL], useFactory: (pool: Pool) => createDatabase(pool) },
   ],

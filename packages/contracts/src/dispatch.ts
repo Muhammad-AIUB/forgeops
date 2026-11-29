@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { FAILURE_CATEGORIES } from './execution';
+import type { FailureCategory } from './execution';
 
 /**
  * Control Plane Worker ⇄ Worker Runtime dispatch envelopes (ADR-021 §4).
@@ -13,6 +13,9 @@ export const JOB_TTL_SECONDS = 60;
 export const MAX_JOB_INPUT_BYTES = 256 * 1024;
 export const MAX_RESULT_OUTPUT_BYTES = 256 * 1024;
 export const WORKER_RUNTIME_AUDIENCE = 'forgeops-worker-runtime';
+
+/** Failure categories a Worker Runtime result may carry (subset of FAILURE_CATEGORIES). */
+export const RUNTIME_FAILURE_CATEGORIES = ['TRANSIENT', 'PERMANENT', 'TIMEOUT', 'CANCELLED'] as const satisfies readonly FailureCategory[];
 
 export const jobPayloadSchema = z
   .object({
@@ -54,7 +57,9 @@ export const resultPayloadSchema = z
     output: z.unknown().optional(),
     failure: z
       .object({
-        category: z.enum(FAILURE_CATEGORIES),
+        // The untrusted runtime may only report activity-level categories; control-plane categories
+        // (approval outcomes, INVALID_RESULT, INFRASTRUCTURE) are decided by the control plane (security review).
+        category: z.enum(RUNTIME_FAILURE_CATEGORIES),
         message: z.string().max(1000),
         retryable: z.boolean(),
       })

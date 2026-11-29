@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
-import type { FailureCategory, LogLevel } from '@forgeops/contracts';
+import type { LogLevel, RUNTIME_FAILURE_CATEGORIES } from '@forgeops/contracts';
+
+/** Categories the untrusted runtime may report (security review). */
+type FailureCategory = (typeof RUNTIME_FAILURE_CATEGORIES)[number];
 
 /**
  * Allowlisted, credential-free activity implementations (ADR-004, ADR-011, ADR-021).

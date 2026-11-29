@@ -121,13 +121,15 @@ The Control Plane Worker and the Worker Runtime run as their own processes from 
 | Execution | Execution state, starting runs on a pinned workflow version, and all communication with Temporal |
 | Approvals | Recording approval decisions for sensitive steps and passing them to Execution |
 | Audit | Append-oriented records of privileged actions and execution events |
+| Projects | Projects and descriptive repository metadata ([ADR-022](docs/adr/022-projects-and-notifications-modules.md)) |
+| Notifications | Per-user in-app notifications ([ADR-022](docs/adr/022-projects-and-notifications-modules.md)) |
 
 **Processes that are not business modules:**
 
 - **Control Plane Worker** (trusted): runs the Temporal interpreter, dispatches signed jobs, validates results and records them through Execution.
 - **Worker Runtime** (untrusted): runs only allowlisted, credential-free activities sent by the Control Plane Worker. It has no Temporal, database or API access ([ADR-021](docs/adr/021-worker-runtime-outside-temporal.md)).
 
-Modules communicate through explicit public interfaces. A module never reaches into another module's repositories or tables. A shared PostgreSQL instance does **not** mean shared ownership of every table. Any module beyond these five requires a new ADR.
+Modules communicate through explicit public interfaces. A module never reaches into another module's repositories or tables. A shared PostgreSQL instance does **not** mean shared ownership of every table. ADR-022 added Projects and Notifications to the original five modules; any further module requires a new ADR.
 
 ## Users, roles, and approvals
 
@@ -232,7 +234,10 @@ The rows for frontend hosting, database placement, the reverse proxy and contain
 
 ## Repository status and getting started
 
-This repository is currently in its planning stage. The application scaffold and runnable development environment have not been published yet, so there are no setup commands to run at this point. Installation and contribution instructions will be added once the first executable milestone is ready.
+The MVP is implemented as a **local development** setup: the API, Control Plane Worker, Worker Runtime and web app run on one machine with a local Temporal dev server and PostgreSQL in a container. Production hosting is **not** solved (see "Deployment model").
+
+- Setup and startup: [`docs/LOCAL_DEVELOPMENT.md`](docs/LOCAL_DEVELOPMENT.md)
+- Implementation plan and progress: [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md), [`docs/IMPLEMENTATION_PROGRESS.md`](docs/IMPLEMENTATION_PROGRESS.md)
 
 The accepted architecture decisions are in [`docs/adr/`](docs/adr/README.md). Some older design documents have not yet been updated to match them; the ADR index lists the known differences, and the ADRs take precedence.
 

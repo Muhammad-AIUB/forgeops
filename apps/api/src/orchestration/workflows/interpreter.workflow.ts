@@ -19,6 +19,7 @@ import {
   condition,
   defineSignal,
   isCancellation,
+  patched,
   proxyActivities,
   setHandler,
 } from '@temporalio/workflow';
@@ -103,8 +104,26 @@ export async function executionInterpreter(snapshot: ExecutionSnapshot): Promise
           await control.markTimedOut(executionId, { reason: 'Approval timed out', stepId: step.id });
           return { status: 'TIMED_OUT', stepId: step.id };
         }
-        const decision = decisions.get(step.id)!;
-        if (decision.decision === 'REJECTED') {
+        let decision: 'APPROVED' | 'REJECTED' | 'UNVERIFIED' = decisions.get(step.id)!.decision;
+        // Security review M3: the committed Approvals record is authoritative, not the signal itself.
+        // A forged signal, or one delivered before the decision committed, cannot release the step.
+        if (patched('verify-approval-decision')) {
+          try {
+            decision = await control.verifyApprovalDecision({ executionId, stepId: step.id, approvalId });
+          } catch (err) {
+            if (isCancellation(err)) throw err;
+            decision = 'UNVERIFIED';
+          }
+        }
+        if (decision === 'UNVERIFIED') {
+          await control.failExecution(executionId, {
+            category: 'PERMANENT',
+            reason: 'The approval decision could not be verified',
+            stepId: step.id,
+          });
+          return { status: 'FAILED', stepId: step.id };
+        }
+        if (decision === 'REJECTED') {
           await control.failExecution(executionId, {
             category: 'APPROVAL_REJECTED',
             reason: 'Approval was rejected',
