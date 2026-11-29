@@ -1,0 +1,229 @@
+import { Inject, Injectable } from '@nestjs/common';
+import { and, asc, count, eq, ilike, or, type SQL } from 'drizzle-orm';
+import type { z } from 'zod';
+import type { CreateMemberRequest, listMembersQuerySchema, Page, Role, UpdateMemberRequest, UserDto } from '@forgeops/contracts';
+import { DRIZZLE, type Database, type Tx } from '../../common/database/database.module';
+import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
+import { AppError } from '../../common/errors/app-error';
+import { offsetOf, toPage } from '../../common/http/pagination';
+import { AuditService } from '../audit/audit.service';
+import { toUserDto } from './auth.service';
+import { users, type UserRow } from './identity.schema';
+import { PasswordService } from './password.service';
+import { SessionsService } from './sessions.service';
+
+export type ListMembersQuery = z.output<typeof listMembersQuerySchema>;
+
+/** Escapes LIKE wildcards so a search term is matched literally. */
+function likePattern(term: string): string {
+  return `%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+/** Postgres unique_violation, whether or not the driver error is wrapped by Drizzle. */
+function isUniqueViolation(err: unknown): boolean {
+  const code = (e: unknown): unknown => (e !== null && typeof e === 'object' ? (e as { code?: unknown }).code : undefined);
+  const cause = err !== null && typeof err === 'object' ? (err as { cause?: unknown }).cause : undefined;
+  return code(err) === '23505' || code(cause) === '23505';
+}
+
+/**
+ * Team and role management (Feature 02, ADR-009). Owner-only; the controller enforces `member:manage`.
+ * Invariants: at least one active Owner always remains; an Owner cannot deactivate themself.
+ * Role changes take effect on the next request because SessionsService re-reads the role every time.
+ */
+@Injectable()
+export class MembersService {
+  constructor(
+    @Inject(DRIZZLE) private readonly db: Database,
+    private readonly passwords: PasswordService,
+    private readonly sessions: SessionsService,
+    private readonly audit: AuditService,
+  ) {}
+
+  async list(query: ListMembersQuery): Promise<Page<UserDto>> {
+    const conditions: SQL[] = [];
+    if (query.q) {
+      const pattern = likePattern(query.q);
+      conditions.push(or(ilike(users.email, pattern), ilike(users.displayName, pattern))!);
+    }
+    if (query.role) conditions.push(eq(users.role, query.role));
+    if (query.active) conditions.push(eq(users.active, query.active === 'true'));
+    const where = conditions.length > 0 ? and(...conditions) : undefined;
+
+    const [rows, totals] = await Promise.all([
+      this.db
+        .select()
+        .from(users)
+        .where(where)
+        .orderBy(asc(users.displayName), asc(users.id))
+        .limit(query.pageSize)
+        .offset(offsetOf(query.page, query.pageSize)),
+      this.db.select({ total: count() }).from(users).where(where),
+    ]);
+    return toPage(rows.map(toUserDto), totals[0]?.total ?? 0, query.page, query.pageSize);
+  }
+
+  async create(input: CreateMemberRequest, ctx: RequestContext): Promise<UserDto> {
+    const email = input.email.toLowerCase();
+    const [existing] = await this.db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
+    if (existing) throw this.emailTaken();
+
+    const passwordHash = await this.passwords.hash(input.initialPassword);
+    try {
+      const row = await this.db.transaction(async (tx) => {
+        const [created] = await tx
+          .insert(users)
+          .values({ email, displayName: input.displayName, passwordHash, role: input.role })
+          .returning();
+        await this.audit.record(
+          {
+            actor: ctx.actor,
+            action: 'member.created',
+            targetType: 'user',
+            targetId: created!.id,
+            severity: 'security',
+            requestId: ctx.requestId,
+            metadata: { email, displayName: input.displayName, role: input.role },
+          },
+          tx,
+        );
+        return created!;
+      });
+      return toUserDto(row);
+    } catch (err) {
+      // A concurrent create with the same email loses the race on the unique index.
+      if (isUniqueViolation(err)) throw this.emailTaken();
+      throw err;
+    }
+  }
+
+  async update(id: string, input: UpdateMemberRequest, ctx: RequestContext): Promise<UserDto> {
+    const row = await this.db.transaction(async (tx) => {
+      const activeOwners = await this.lockActiveOwners(tx);
+      const target = await this.lockUser(tx, id);
+
+      const roleChanged = input.role !== undefined && input.role !== target.role;
+      const nameChanged = input.displayName !== undefined && input.displayName !== target.displayName;
+      if (!roleChanged && !nameChanged) return target;
+
+      if (roleChanged && target.role === 'OWNER' && target.active && activeOwners.length <= 1) {
+        throw this.lastOwner();
+      }
+
+      const patch: Partial<Pick<UserRow, 'role' | 'displayName'>> & { updatedAt: Date } = { updatedAt: new Date() };
+      if (roleChanged) patch.role = input.role as Role;
+      if (nameChanged) patch.displayName = input.displayName!;
+      const [updated] = await tx.update(users).set(patch).where(eq(users.id, id)).returning();
+
+      if (nameChanged) {
+        await this.audit.record(
+          {
+            actor: ctx.actor,
+            action: 'member.updated',
+            targetType: 'user',
+            targetId: id,
+            requestId: ctx.requestId,
+            metadata: { from: { displayName: target.displayName }, to: { displayName: input.displayName } },
+          },
+          tx,
+        );
+      }
+      if (roleChanged) {
+        await this.audit.record(
+          {
+            actor: ctx.actor,
+            action: 'member.role_changed',
+            targetType: 'user',
+            targetId: id,
+            severity: 'security',
+            requestId: ctx.requestId,
+            metadata: { from: target.role, to: input.role },
+          },
+          tx,
+        );
+      }
+      return updated!;
+    });
+    return toUserDto(row);
+  }
+
+  async deactivate(id: string, actor: AuthUser, ctx: RequestContext): Promise<UserDto> {
+    if (id === actor.id) {
+      throw AppError.conflict('CANNOT_DEACTIVATE_SELF', 'You cannot deactivate your own account.');
+    }
+    const row = await this.db.transaction(async (tx) => {
+      const activeOwners = await this.lockActiveOwners(tx);
+      const target = await this.lockUser(tx, id);
+      if (!target.active) return target;
+      if (target.role === 'OWNER' && activeOwners.length <= 1) throw this.lastOwner();
+
+      const [updated] = await tx.update(users).set({ active: false, updatedAt: new Date() }).where(eq(users.id, id)).returning();
+      await this.sessions.revokeAllForUser(id, 'user_deactivated', undefined, tx);
+      await this.audit.record(
+        {
+          actor: ctx.actor,
+          action: 'member.deactivated',
+          targetType: 'user',
+          targetId: id,
+          severity: 'security',
+          requestId: ctx.requestId,
+          metadata: { email: target.email, role: target.role },
+        },
+        tx,
+      );
+      return updated!;
+    });
+    return toUserDto(row);
+  }
+
+  async reactivate(id: string, ctx: RequestContext): Promise<UserDto> {
+    const row = await this.db.transaction(async (tx) => {
+      const target = await this.lockUser(tx, id);
+      if (target.active) return target;
+      const [updated] = await tx.update(users).set({ active: true, updatedAt: new Date() }).where(eq(users.id, id)).returning();
+      await this.audit.record(
+        {
+          actor: ctx.actor,
+          action: 'member.reactivated',
+          targetType: 'user',
+          targetId: id,
+          severity: 'security',
+          requestId: ctx.requestId,
+          metadata: { email: target.email, role: target.role },
+        },
+        tx,
+      );
+      return updated!;
+    });
+    return toUserDto(row);
+  }
+
+  /**
+   * Locks every active Owner row (in id order, so concurrent callers cannot deadlock). Two concurrent
+   * demotions/deactivations serialise here; the second re-evaluates after the first commits and sees
+   * only the remaining Owner, so the last Owner can never be removed.
+   */
+  private async lockActiveOwners(tx: Tx): Promise<string[]> {
+    const rows = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.role, 'OWNER'), eq(users.active, true)))
+      .orderBy(asc(users.id))
+      .for('update');
+    return rows.map((r) => r.id);
+  }
+
+  private async lockUser(tx: Tx, id: string): Promise<UserRow> {
+    const [row] = await tx.select().from(users).where(eq(users.id, id)).limit(1).for('update');
+    if (!row) throw AppError.notFound('Member');
+    return row;
+  }
+
+  private emailTaken(): AppError {
+    return AppError.conflict('EMAIL_TAKEN', 'A member with this email already exists.');
+  }
+
+  private lastOwner(): AppError {
+    return AppError.conflict('LAST_OWNER', 'At least one active Owner must remain.');
+  }
+}

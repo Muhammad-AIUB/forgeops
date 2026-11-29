@@ -5,6 +5,8 @@ import { AuthService } from './auth.service';
 import { CsrfGuard } from './csrf.guard';
 import { IdentityDirectoryService } from './identity-directory.service';
 import { LoginThrottlerGuard } from './login-throttler.guard';
+import { MembersController } from './members.controller';
+import { MembersService } from './members.service';
 import { PasswordService } from './password.service';
 import { PermissionsGuard } from './permissions.guard';
 import { SessionGuard } from './session.guard';
@@ -17,9 +19,10 @@ import { SessionsService } from './sessions.service';
  */
 @Global()
 @Module({
-  controllers: [AuthController],
+  controllers: [AuthController, MembersController],
   providers: [
     AuthService,
+    MembersService,
     PasswordService,
     SessionsService,
     IdentityDirectoryService,
