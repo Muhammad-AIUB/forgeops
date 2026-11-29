@@ -1,6 +1,6 @@
 # ADR-002: MVP Business Modules and Worker Runtime
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by [ADR-021](021-worker-runtime-outside-temporal.md)** (2026-11-30). The module list is unchanged.
 - **Date recorded:** 2026-11-29
 - **Decisions covered:** D2
 - **Scope:** MVP
@@ -37,3 +37,13 @@ The API is a modular monolith. Earlier documents list different module sets: the
 - **Contradiction:** `README.md` "Planned modules" lists Identity, Organizations, Projects, Workflows, Deployments, Integrations, AI Gateway, Approvals, Audit. It has no Execution module and includes five modules outside D2.
 - **Contradiction:** `docs/assets/architecture-overview.svg` shows "Identity & Orgs", "Projects", "Deployments", "Integrations" and "AI Gateway" in the control plane.
 - **Gap:** `MODULE_BOUNDARIES.md`, `docs/MODULE_DEPENDENCIES.md` and `docs/DATA_ARCHITECTURE.md` do not include the Approvals module.
+
+## Amendment (ADR-021, 2026-11-30)
+
+The original decision above is kept unchanged for history.
+
+- **Unchanged:** the five business modules, and "the Worker Runtime is a separate process, not a business module".
+- **Added:** the Worker Runtime runs **outside Temporal**. It is an untrusted executor of allowlisted, credential-free activities. It has no Temporal, database or API credentials.
+- **Added:** a second process, the **Control Plane Worker**. It is trusted, uses the same codebase as the API, and is not a business module. It runs the Temporal workflow interpreter and dispatches jobs to the Worker Runtime.
+
+**Why:** the owner's stricter Worker Runtime security requirement (ADR-021, Context).

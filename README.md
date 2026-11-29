@@ -1,13 +1,13 @@
 <div align="center">
   <img src="docs/assets/forgeops-hero-concept.png" alt="ForgeOps concept banner" width="100%" />
   <h1>ForgeOps</h1>
-  <p><strong>A self-hosted platform for reliable engineering workflow automation.</strong></p>
+  <p><strong>A platform for reliable engineering workflow automation.</strong></p>
   <p>Define, execute, observe, and govern operational workflows from one developer-focused control plane.</p>
   <p>
     <img alt="Project status" src="https://img.shields.io/badge/status-early%20planning-orange" />
     <img alt="Architecture" src="https://img.shields.io/badge/architecture-modular%20monolith-blue" />
     <img alt="Backend" src="https://img.shields.io/badge/backend-TypeScript%20%7C%20NestJS%2011-3178C6" />
-    <img alt="Deployment model" src="https://img.shields.io/badge/deployment-self--hosted-64748b" />
+    <img alt="Deployment model" src="https://img.shields.io/badge/deployment-under%20review-64748b" />
   </p>
   <p><em>Concept visuals are illustrative; they are not screenshots of a running product.</em></p>
 </div>
@@ -18,7 +18,7 @@
 
 Engineering teams often manage deployments, scheduled jobs, infrastructure checks, incident response, and operational runbooks across several disconnected tools. The work is repetitive, execution history can be fragmented, and high-impact actions need clear safeguards.
 
-**ForgeOps is being designed to bring those workflows under one self-hosted, auditable system.** Teams will be able to define repeatable workflows, run them through durable workers, inspect every execution, and require human approval before sensitive actions.
+**ForgeOps is being designed to bring those workflows under one auditable system.** Teams will be able to define repeatable workflows, run them through durable workers, inspect every execution, and require human approval before sensitive actions.
 
 ForgeOps is an engineering workflow orchestration platform, not a GitHub Actions clone and not just an AI chat interface. Its core value is reliable workflow execution, integration boundaries, observability, and operational control. AI is an optional assistant within those guardrails, planned for a later stage.
 
@@ -56,7 +56,8 @@ The first release is deliberately small. It is defined by the accepted [Architec
 **In the MVP**
 
 - A modular monolith API with five business modules: **Identity, Workflow, Execution, Approvals, Audit**.
-- A separate **Worker Runtime** process that runs only allowlisted, credential-free activities.
+- A trusted **Control Plane Worker** process that runs the Temporal workflow interpreter.
+- A separate, untrusted **Worker Runtime** process that runs only allowlisted, credential-free activities. It has no Temporal, database or API credentials.
 - Versioned, immutable workflow definitions. The server assigns version numbers, and each execution is pinned to one published version.
 - Sequential steps, run in the order they appear in the definition.
 - Durable execution through a generic Temporal workflow interpreter, with retries, timeouts, and failure recovery.
@@ -64,7 +65,7 @@ The first release is deliberately small. It is defined by the accepted [Architec
 - Audit records for privileged actions, approvals, rejections, and approval timeouts.
 - Local email and password login with server-side sessions.
 - Structured logs, health checks, and a private Temporal UI for diagnosis.
-- Single-server deployment with Docker Compose.
+- Deployment model: **under review** (see [Deployment model](#deployment-model-under-review)).
 
 **Not in the MVP** (future scope; each needs its own design and approval)
 
@@ -80,11 +81,17 @@ The first release is deliberately small. It is defined by the accepted [Architec
 
 ForgeOps is planned around a **Modular Monolith Control Plane with a separate Worker Runtime**.
 
-- The **Control Plane** is one API process (NestJS) containing the five MVP business modules. Each module owns its own tables and exposes a public interface. Modules never query another module's tables, and there are no foreign keys between tables owned by different modules.
-- The **Worker Runtime** is a **separate process, not a business module**. In the MVP it executes only allowlisted, credential-free activities from the Activity Registry and owns no business data. It never accesses the ForgeOps database or module repositories. Worker results return through a Control Plane Task Queue, where an API-side activity records them through the Execution module's public interface.
-- **Temporal** provides durable workflow orchestration. A generic workflow interpreter runs each execution from an immutable, secret-free snapshot of the published workflow definition. Only the Execution module talks to Temporal.
-- **PostgreSQL** stores application data. ForgeOps and Temporal share one PostgreSQL container but use separate logical databases and separate database users, so ForgeOps migrations cannot touch Temporal's data.
-- **Caddy** is the single public entry point. It serves the frontend's static files, proxies the API, and handles HTTPS automatically. The Temporal UI is not exposed through Caddy.
+- The **Control Plane** is trusted and has two processes from the same NestJS codebase:
+  - The **API** contains the five MVP business modules. Each module owns its own tables and exposes a public interface. Modules never query another module's tables, and there are no foreign keys between tables owned by different modules. The API acts as a Temporal client: it starts executions, and Execution sends approval signals.
+  - The **Control Plane Worker** runs the Temporal workflow interpreter. It dispatches each step to the Worker Runtime as a signed, one-time job, then validates the returned result and records it through the Execution module's public interface.
+- The **Worker Runtime** is a **separate, untrusted process, not a business module**, and runs **outside Temporal** ([ADR-021](docs/adr/021-worker-runtime-outside-temporal.md)):
+  - It executes only allowlisted, credential-free activities from the Activity Registry.
+  - It has no Temporal, database or API credentials.
+  - It cannot signal or approve workflows, and cannot change execution state.
+  - It returns each result in the response to the job request; the control plane has no endpoint that accepts results.
+- **Temporal** provides durable workflow orchestration. A generic workflow interpreter runs each execution from an immutable, secret-free snapshot of the published workflow definition. Among business modules, only Execution talks to Temporal.
+- **PostgreSQL** stores application data. The accepted ADR-015 places ForgeOps and Temporal in one PostgreSQL container with separate logical databases and users. This is under review (see [Deployment model](#deployment-model-under-review)).
+- **Caddy** is the single public entry point under the accepted ADR-013 and ADR-016; this is also under review. The Temporal UI is never publicly exposed (ADR-017).
 - External systems will be accessed through adapters rather than letting business modules depend directly on vendor-specific implementations.
 
 ![ForgeOps proposed system architecture](docs/assets/architecture-overview.svg)
@@ -97,7 +104,7 @@ A modular monolith keeps the initial system straightforward to build, test, and 
 
 If a module later needs independent scaling or release cycles, it can be extracted into a service using the boundaries and interfaces established from the beginning. The plan is **not** to split everything into microservices prematurely.
 
-The Worker Runtime is the one part that runs as its own process from the start, because activity execution should be isolated from the API and scaled separately.
+The Control Plane Worker and the Worker Runtime run as their own processes from the start. Workflow interpretation needs a long-running process, and activity execution must be isolated from every credential the control plane holds.
 
 ### Planned workflow lifecycle
 
@@ -115,7 +122,10 @@ The Worker Runtime is the one part that runs as its own process from the start, 
 | Approvals | Recording approval decisions for sensitive steps and passing them to Execution |
 | Audit | Append-oriented records of privileged actions and execution events |
 
-**Worker Runtime (separate process, not a business module):** runs only allowlisted, credential-free activities on behalf of the Temporal interpreter. It has no database access and returns results through the Control Plane Task Queue.
+**Processes that are not business modules:**
+
+- **Control Plane Worker** (trusted): runs the Temporal interpreter, dispatches signed jobs, validates results and records them through Execution.
+- **Worker Runtime** (untrusted): runs only allowlisted, credential-free activities sent by the Control Plane Worker. It has no Temporal, database or API access ([ADR-021](docs/adr/021-worker-runtime-outside-temporal.md)).
 
 Modules communicate through explicit public interfaces. A module never reaches into another module's repositories or tables. A shared PostgreSQL instance does **not** mean shared ownership of every table. Any module beyond these five requires a new ADR.
 
@@ -181,6 +191,23 @@ The MVP stack below follows the accepted ADRs.
 
 Additional infrastructure (for example, Redis or a separate message broker) will only be introduced when a concrete requirement justifies it.
 
+The rows for frontend hosting, database placement, the reverse proxy and containers come from accepted ADRs (013, 015, 016) written for a single self-managed server. They are **under review** (see below).
+
+## Deployment model (under review)
+
+- **Accepted ADRs still describe** a single-server deployment with Docker Compose, Caddy and one PostgreSQL container (ADR-013, ADR-015, ADR-016). They have not been superseded.
+- **Current direction from the project owner:**
+  - frontend and API on Vercel, plus managed services;
+  - **no VPS**;
+  - an **absolute budget of $0**;
+  - Temporal remains the preferred orchestration engine for now.
+- **Production deployment feasibility is unresolved.** No hosting path has been verified for Temporal and the two worker processes under these constraints. The full architecture cannot be deployed to production for free.
+- **Positioning:** ForgeOps does **not** claim to be self-hosted under the proposed managed-service architecture.
+- **Temporal UI:** it remains local or private and is never publicly exposed (ADR-017).
+- **Background material:**
+  - [Vercel-first architecture evaluation](docs/VERCEL_FIRST_ARCHITECTURE_EVALUATION.md);
+  - [zero-budget spike plan](docs/VERCEL_FIRST_SPIKE_PLAN.md), a local proof of concept, not production validation.
+
 ## Roadmap
 
 | Stage | Outcome | Scope | Status |
@@ -218,5 +245,5 @@ Feedback on the product scope, workflow model, module boundaries, and architectu
 <div align="center">
   <strong>ForgeOps — Make engineering operations repeatable, observable, and controlled.</strong>
   <br />
-  <sub>Designed for self-hosted environments. Built with a human-in-control approach to automation.</sub>
+  <sub>Built with a human-in-control approach to automation.</sub>
 </div>

@@ -7,13 +7,43 @@ ForgeOps uses allowlisted activity execution.
 
 Workers must not execute arbitrary user-provided shell commands.
 
+### 1.1 Trusted and untrusted workers (ADR-021)
+
+| | Control Plane Worker | Worker Runtime |
+|---|---|---|
+| Trust | Trusted | Untrusted executor |
+| Runs | Temporal workflow interpreter; dispatch, validation and recording activities | Allowlisted, credential-free activity logic only |
+| Temporal | Worker and client | **No access, no credentials** |
+| ForgeOps database | Through module interfaces (Execution) only | **No access, no credentials** |
+| ForgeOps API | — | **No access, no credentials** |
+| Approvals / signals | Approval signals come only from Execution, after the Approvals module records a decision | **Cannot signal or approve** |
+| Execution state | Recorded only through the Execution module | **Cannot change it**; its output is validated data |
+
+The two roles must not be merged without an explicit security analysis.
+
 ## 2. Activity Execution
 
 - Activities must be explicitly registered.
 - Each activity must validate its input.
 - Activities must have execution timeouts.
-- Activity results must be reported through Temporal.
+- Activity results are returned to the Control Plane Worker over the authenticated dispatch channel. They are validated there and recorded through the Execution module (ADR-021). *(This replaces the earlier rule "Activity results must be reported through Temporal".)*
 - Unsupported activities must be rejected.
+- Each activity has a registered, versioned result schema. Results that do not match are rejected (ADR-021 §4.5).
+
+### 2.1 Job dispatch (summary of ADR-021 §4)
+
+The protocol details are a recommended design and are not yet approved.
+
+- The Control Plane Worker sends a **signed, one-time job** to the Worker Runtime, and the result returns in the response.
+- **There is no result-submission endpoint on the control plane.**
+- **Job identity and one-time authorization:**
+  - each job carries a unique `jobId`, `executionId`, `stepId`, `attempt`, the activity type and version, issue and expiry times, and an audience;
+  - the Worker Runtime rejects jobs that are expired, unsigned, replayed or not on its allowlist.
+- **Result checks:** the Control Plane Worker checks the result's authenticity, its correlation to the job, the outcome value, the result schema and its size.
+  - A forged or malformed result is not recorded.
+  - It fails the attempt as non-retryable and creates an audit security event.
+- **Duplicates:** duplicate results for the same `executionId + stepId + attempt` are deduplicated by Execution. Conflicting duplicates are audited.
+- **Failures:** an unreachable or timed-out Worker Runtime is a transient failure, retried by Temporal with a new `jobId`.
 
 ## 3. Approval Policy
 
@@ -44,3 +74,4 @@ Untrusted build and test workloads must use an isolated execution environment be
 - Network access restrictions.
 - Secret injection and rotation.
 - Stronger execution isolation.
+- Dispatch key management (generation, storage, rotation, revocation) — open in ADR-021.

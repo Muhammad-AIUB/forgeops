@@ -6,7 +6,7 @@ The decisions recorded here (D1–D10, F1–F14) were approved by the project ow
 
 ## How to read these records
 
-- **Status** is `Accepted` for every ADR in this set.
+- **Status** is `Accepted` for every ADR in this set. An ADR marked *amended by* keeps its original text for history. Its amendment section says what changed and why.
 - **Decisions covered** lists the original decision IDs, so each decision can be traced back.
 - **Scope** separates MVP decisions from documentation decisions. Anything labelled *Future Considerations (not accepted)* is not an accepted decision.
 - **Alternatives Considered** lists the options each decision rules out. Where the approval record did not include detailed reasons, the ADR says so instead of inventing them.
@@ -16,10 +16,10 @@ The decisions recorded here (D1–D10, F1–F14) were approved by the project ow
 
 | ADR | Title | Decisions | Scope |
 |---|---|---|---|
-| [001](001-worker-result-persistence.md) | Worker results persisted through a Control Plane Task Queue | D1, F6 | MVP |
-| [002](002-mvp-business-modules.md) | MVP business modules and Worker Runtime | D2 | MVP |
+| [001](001-worker-result-persistence.md) | Worker results persisted through a Control Plane Task Queue *(amended by 021)* | D1, F6 | MVP |
+| [002](002-mvp-business-modules.md) | MVP business modules and Worker Runtime *(amended by 021)* | D2 | MVP |
 | [003](003-no-cross-module-foreign-keys.md) | No cross-module-schema foreign keys | F7 | MVP |
-| [004](004-generic-temporal-workflow-interpreter.md) | Generic Temporal workflow interpreter and snapshot input | D3, F5 | MVP |
+| [004](004-generic-temporal-workflow-interpreter.md) | Generic Temporal workflow interpreter and snapshot input *(amended by 021)* | D3, F5 | MVP |
 | [005](005-server-assigned-workflow-versions.md) | Server-assigned workflow versions and execution pinning | F10 | MVP |
 | [006](006-sequential-steps-without-dependson.md) | Sequential steps by array order; no `dependsOn` | F14 | MVP |
 | [007](007-approval-flow-and-outcomes.md) | Approval flow and approval outcomes | F1, F3 | MVP |
@@ -36,6 +36,7 @@ The decisions recorded here (D1–D10, F1–F14) were approved by the project ow
 | [018](018-testing-stack.md) | Testing stack | D8 | MVP |
 | [019](019-phased-observability.md) | Phased observability | D9 | MVP phase + later phase |
 | [020](020-merge-container-architecture-doc.md) | Merge container architecture into deployment architecture | F12 | Documentation |
+| [021](021-worker-runtime-outside-temporal.md) | Worker Runtime outside Temporal, with authenticated job dispatch from a trusted Control Plane Worker | P3-I | MVP (dispatch protocol details not yet approved) |
 
 ## Decision traceability
 
@@ -55,6 +56,7 @@ The decisions recorded here (D1–D10, F1–F14) were approved by the project ow
 | | | | F12 | 020 |
 | | | | F13 | 010 |
 | | | | F14 | 006 |
+| P3-I | 021 (amends 001, 002, 004) | | | |
 
 ## Existing documents that need correction
 

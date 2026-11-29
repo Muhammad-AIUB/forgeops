@@ -1,6 +1,6 @@
 # ADR-001: Worker Results Persisted Through a Control Plane Task Queue
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by [ADR-021](021-worker-runtime-outside-temporal.md)** (2026-11-30). D1 bullets 2–3 and the Consequence about the API process are superseded; D1 bullets 1 and 4, and F6, remain in force.
 - **Date recorded:** 2026-11-29
 - **Decisions covered:** D1, F6
 - **Scope:** MVP
@@ -51,3 +51,30 @@ Activity results produced by the Worker must still end up in Execution's records
 
 - `docs/WORKER_SECURITY_MODEL.md` §2 ("Activity results must be reported through Temporal") and `docs/MODULE_DEPENDENCIES.md` §3 ("Direct database access from workflow workers" forbidden) are consistent with this ADR.
 - `docs/FAILURE_HANDLING.md` §4 asks for "stable idempotency keys" without defining one; this ADR defines the key. No contradiction.
+
+## Amendment (ADR-021, 2026-11-30)
+
+The original decision above is kept unchanged for history.
+
+**Superseded:**
+- "Worker results are persisted through a **Control Plane Task Queue**."
+- The **API-side activity** served from that queue.
+- The Consequence "The API process must host the activity implementation … so it also acts as a Temporal worker".
+
+**Why:**
+- The project owner required that the Worker Runtime hold **no Temporal credentials**. It must also be unable to signal or approve workflows, and unable to change execution state directly. A Temporal worker cannot meet that requirement.
+- Under the proposed Vercel-first hosting, the API runs as time-limited Functions. It therefore cannot be a long-running Temporal worker.
+
+**Now:**
+- A trusted **Control Plane Worker** runs the interpreter.
+- It dispatches each step to the Worker Runtime over an authenticated channel and receives the result in the response.
+- It validates the result and records it **through Execution's public interface**.
+- See ADR-021 §2 and §4.
+
+**Still in force:**
+- The Worker Runtime does not access the ForgeOps database.
+- Execution is the only writer of execution state.
+- The idempotency key `executionId + stepId + attempt`.
+- F6 (logical attempt).
+
+ADR-001 rejected "Worker reports results to the API over a separate HTTP endpoint" because result delivery should stay inside Temporal. ADR-021 keeps the spirit of that rejection: there is still **no result endpoint on the control plane**. The result returns in the response to the control plane's own request, and the durable retry stays in Temporal, through the dispatch activity.

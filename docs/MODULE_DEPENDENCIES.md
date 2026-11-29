@@ -43,17 +43,23 @@ internal implementation.
 - Accepts important audit events.
 - Owns audit records.
 
-### Worker Runtime
-- Runs as a separate application process.
-- Executes workflow activities through Temporal.
-- Must not access internal module repositories.
-- Must never access the ForgeOps database directly.
+### Control Plane Worker (ADR-021)
+- Trusted application process; same codebase as the API; not a business module.
+- Runs the Temporal workflow interpreter.
+- Uses Execution's public interface and Temporal adapter.
+- Dispatches signed jobs to the Worker Runtime.
 
-### Worker Result Persistence (ADR-001)
-- Worker results return through the Control Plane Task Queue.
-- An API-side activity receives the result and calls
-  Execution's public interface.
-- Execution persists the result through its own module logic.
+### Worker Runtime
+- Runs as a separate application process, outside Temporal (ADR-021).
+- Executes allowlisted activities only when the Control Plane Worker sends it a signed job.
+- Must not access internal module repositories.
+- Must never access the ForgeOps database, Temporal or the ForgeOps API, and holds no credentials for them.
+
+### Worker Result Persistence (ADR-001, amended by ADR-021)
+- The Worker Runtime returns each result in the response to the job request.
+- There is no result endpoint on the control plane.
+- The Control Plane Worker validates the result and calls Execution's public interface.
+- Execution persists the result through its own module logic, idempotently by `executionId + stepId + attempt`.
 
 ## 3. Forbidden Dependencies
 
@@ -61,6 +67,7 @@ internal implementation.
 - Importing another module's internal repository.
 - Accessing another module's private business logic.
 - Direct database access from workflow workers.
+- Any connection from the Worker Runtime to Temporal, the database or the ForgeOps API (ADR-021).
 
 ## 4. Communication Rules
 
@@ -85,11 +92,13 @@ Approvals Module
 Business Modules
     -> Audit Public Interface
 
-Control Plane Activity
+Control Plane Worker (interpreter + control activities)
+    -> Temporal (through Execution's Temporal adapter)
     -> Execution Public Interface
+    -> Worker Runtime (signed job dispatch, ADR-021)
 
 Worker Runtime
-    -> Temporal
+    -> (no dependencies on ForgeOps components or Temporal)
 
 ## 6. Future Considerations
 
