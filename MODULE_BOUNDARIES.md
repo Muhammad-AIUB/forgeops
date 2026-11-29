@@ -99,6 +99,33 @@ Approval rules (ADR-009):
 Approvals does not signal Temporal directly.
 The Execution module signals Temporal (ADR-002, ADR-007).
 
+## 5a. Projects Module (ADR-022)
+
+Responsibilities:
+- Projects and their descriptive repository metadata
+- Project archive and restore
+
+Owns:
+- Projects
+
+Rules:
+- Repository metadata is descriptive only; no external
+  integration is configured in the MVP.
+- Workflows reference a project by stored identifier
+  (no cross-module foreign key, ADR-003).
+
+## 5b. Notifications Module (ADR-022)
+
+Responsibilities:
+- Per-user in-app notifications and read state
+
+Owns:
+- Notifications
+
+Rules:
+- Other modules publish through its public interface.
+- In-app only; no email, SMS or paid delivery channel.
+
 ## 6. Worker Runtime
 
 Worker Runtime is a separate application process,
