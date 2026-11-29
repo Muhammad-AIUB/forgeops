@@ -37,6 +37,7 @@ The decisions recorded here (D1–D10, F1–F14) were approved by the project ow
 | [019](019-phased-observability.md) | Phased observability | D9 | MVP phase + later phase |
 | [020](020-merge-container-architecture-doc.md) | Merge container architecture into deployment architecture | F12 | Documentation |
 | [021](021-worker-runtime-outside-temporal.md) | Worker Runtime outside Temporal, with authenticated job dispatch from a trusted Control Plane Worker | P3-I | MVP (dispatch protocol details not yet approved) |
+| [022](022-projects-and-notifications-modules.md) | Projects and Notifications modules *(amends 002)* | P4-A | MVP |
 
 ## Decision traceability
 
