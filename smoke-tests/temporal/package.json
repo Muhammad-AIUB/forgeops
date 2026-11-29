@@ -1,0 +1,27 @@
+{
+  "name": "forgeops-temporal-smoke-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Local smoke test: one Temporal Workflow calls one Activity against the local Temporal dev server. Not the ForgeOps Control Plane Worker or Worker Runtime.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.3.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "worker": "node dist/worker.js",
+    "client": "node dist/client.js"
+  },
+  "dependencies": {
+    "@temporalio/activity": "1.27.0",
+    "@temporalio/client": "1.27.0",
+    "@temporalio/common": "1.27.0",
+    "@temporalio/worker": "1.27.0",
+    "@temporalio/workflow": "1.27.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "typescript": "7.0.2"
+  }
+}
