@@ -1,6 +1,6 @@
 # ADR-004: Generic Temporal Workflow Interpreter and Snapshot Input
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by [ADR-021](021-worker-runtime-outside-temporal.md)** (2026-11-30). This changes where the interpreter runs and how activities are executed. D3 and F5 otherwise remain in force.
 - **Date recorded:** 2026-11-29
 - **Decisions covered:** D3, F5
 - **Scope:** MVP
@@ -48,3 +48,20 @@ A running execution must use exactly the definition version it was started with.
 ## Notes on Existing Documents
 
 - No contradiction found. `docs/WORKFLOW_DEFINITION.md` §4 (Activity Registry) is consistent with this ADR.
+
+## Amendment (ADR-021, 2026-11-30)
+
+The original decision above is kept unchanged for history.
+
+- **Unchanged:**
+  - one generic Temporal workflow interpreter;
+  - an immutable, secret-free, versioned snapshot passed as the Temporal workflow input;
+  - only allowlisted activities;
+  - enforced payload and history size limits.
+- **Clarified:** the interpreter runs on the trusted **Control Plane Worker**, not on the Worker Runtime.
+- **Changed:**
+  - Allowlisted activities are no longer Temporal activities executed by the Worker Runtime.
+  - For each step, the interpreter schedules a control-plane **dispatch activity**. That activity sends a signed job to the Worker Runtime and validates the returned result against the activity's registered result schema (ADR-021 §4).
+  - The job input is the step input taken from the secret-free snapshot, so the secret-free rule applies to jobs as well.
+
+**Why:** the Worker Runtime must hold no Temporal credentials and must not influence workflow control (ADR-021, Context).

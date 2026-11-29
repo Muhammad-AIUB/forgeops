@@ -58,7 +58,8 @@ A new execution must be created to run again.
 
 - Execution Module owns business execution status.
 - Temporal owns durable workflow orchestration.
-- Worker executes registered activities.
+- The Control Plane Worker runs the workflow interpreter (ADR-021).
+- The Worker Runtime executes dispatched, allowlisted activities. It cannot change execution status. Its results are data, validated by the Control Plane Worker and recorded only through the Execution module (ADR-021).
 - Audit Module records important state transitions.
 
 ## 7. Reliability

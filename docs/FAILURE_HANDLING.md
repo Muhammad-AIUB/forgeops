@@ -26,6 +26,19 @@ Examples:
 Temporal durability and activity recovery mechanisms
 should help recover execution.
 
+### Worker Runtime Dispatch Failures (ADR-021)
+- Worker Runtime unreachable, connection refused, or
+  dispatch timeout: transient. Temporal retries the
+  dispatch activity for the same logical attempt,
+  with a new job ID.
+- Lost response after the Worker Runtime executed
+  the job: the retry executes the activity again.
+  Activities must be idempotent, and Execution
+  deduplicates by `executionId + stepId + attempt`.
+- Forged, malformed or schema-invalid result:
+  permanent (non-retryable). The result is not
+  recorded and an audit security event is created.
+
 ## 2. Retry Strategy
 
 - Use exponential backoff.
@@ -40,6 +53,11 @@ Activities must define:
 - Start-to-close timeout
 - Schedule-to-close timeout
 - Heartbeat timeout when appropriate
+
+The control-plane dispatch activity's start-to-close
+timeout is the activity's Registry timeout plus a
+margin. The dispatch activity heartbeats while waiting
+for the Worker Runtime (ADR-021 §4.8).
 
 ## 4. Idempotency
 

@@ -2,7 +2,7 @@
 
 ## 1. What is ForgeOps?
 
-ForgeOps is a self-hosted engineering workflow
+ForgeOps is an engineering workflow
 orchestration platform. Its primary purpose is to
 define, run and govern engineering workflows
 reliably.
@@ -60,8 +60,17 @@ The first version will focus on:
 
 ## 5. Deployment Model
 
-ForgeOps will initially be developed as a
-self-hosted platform.
+The deployment model is under review.
+
+- Accepted ADRs (013, 015, 016) describe a single
+  self-managed server.
+- The project owner's current direction is Vercel
+  plus managed services, with no VPS and a $0
+  budget.
+- Production deployment feasibility is unresolved
+  (see README "Deployment model").
+- ForgeOps does not claim to be self-hosted under
+  the proposed managed-service architecture.
 
 The MVP is multi-user, with Owner and
 Operator roles (ADR-009).
@@ -113,7 +122,6 @@ where it is an architecture change, an ADR):
 
 ## 8. Product Principles
 
-- Self-hosted first.
 - Security by design.
 - Human-controlled automation.
 - Risk-based execution approval.

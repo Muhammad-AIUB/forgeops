@@ -105,27 +105,50 @@ Worker Runtime is a separate application process,
 not a business domain module.
 
 Responsibilities:
-- Executing registered workflow activities
-- Running approved tasks
-- Reporting task results
+- Executing allowlisted activities on request from
+  the Control Plane Worker
+- Returning activity results over the dispatch channel
 - Handling activity-level failures
 
-Workers communicate with Temporal and do not
-directly access internal module repositories.
+The Worker Runtime is an untrusted executor that runs
+outside Temporal (ADR-021). It does not directly access
+internal module repositories.
 
 Boundaries:
-- No direct access to the ForgeOps database (ADR-001).
-- Results return through the Control Plane Task Queue.
-  An API-side activity records them through the
-  Execution module's public interface (ADR-001).
+- No ForgeOps database access and no database
+  credentials (ADR-001, ADR-021).
+- No Temporal access and no Temporal credentials (ADR-021).
+- No ForgeOps API credentials. It cannot signal or
+  approve workflows, and it cannot change execution
+  state (ADR-021).
+- Results return to the Control Plane Worker in the
+  response to a signed, one-time job. The Control Plane
+  Worker validates them and records them through the
+  Execution module's public interface (ADR-021).
 - Executes only allowlisted, credential-free activities
   (ADR-004, ADR-011).
 - Arbitrary shell command execution is prohibited
   (WORKER_SECURITY_MODEL.md, WORKFLOW_DEFINITION.md).
 
-The Worker Runtime talks to Temporal as a separate
-process. Among business modules, only the Execution
-module communicates with Temporal.
+### 6.1 Control Plane Worker
+
+The Control Plane Worker is a trusted application process
+running the same codebase as the API. It is not a business
+module (ADR-002, ADR-021).
+
+Responsibilities:
+- Running the Temporal workflow interpreter (ADR-004)
+- Dispatching signed jobs to the Worker Runtime
+- Validating results against the activity's result schema
+- Recording results through the Execution module's
+  public interface, idempotently by
+  `executionId + stepId + attempt` (ADR-001)
+
+It accesses the database only through module interfaces.
+It never executes arbitrary user-supplied shell commands.
+Among business modules, only the Execution module
+communicates with Temporal; its Temporal adapter runs in
+the API and in the Control Plane Worker.
 
 ## 7. Data Ownership Rules
 
@@ -143,10 +166,14 @@ module communicates with Temporal.
 ## 8. Architectural Constraints
 
 - Modular Monolith for the API application.
-- Separate Worker Runtime process.
+- Separate Control Plane Worker and Worker Runtime
+  processes (ADR-021).
 - PostgreSQL for ForgeOps application data.
 - Temporal for durable workflow orchestration.
 - No microservices in the initial MVP.
 - Multi-user MVP with Owner and Operator roles (ADR-009).
-- Self-hosted deployment initially.
+- Deployment model under review; ForgeOps does not
+  claim to be self-hosted under the proposed
+  managed-service architecture (see README
+  "Deployment model").
 - AI is not an unrestricted execution controller.
