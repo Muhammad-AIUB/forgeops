@@ -25,19 +25,49 @@ logical data ownership per business module.
 ### Audit Module
 - audit_events
 
+### Approvals Module
+- Approval records (table names and field schema
+  not yet decided)
+
+The Approvals module owns approval information such as
+the approval decision, the approver's identity and the
+rejection reason (ADR-002, ADR-007). The approver is
+referenced by identifier, not by a cross-module
+foreign key (ADR-003).
+
 ## 3. Data Ownership Rules
 
 - Each module owns its tables and business rules.
 - Modules must not directly query another module's tables.
 - Cross-module communication must use public interfaces.
 - Database access must remain inside the owning module.
+- No foreign keys between tables owned by different
+  modules. Foreign keys inside one module are allowed (ADR-003).
+- Cross-module references use stored identifiers,
+  immutable snapshots and module public interfaces (ADR-003).
 
 ## 4. Workflow Versioning
 
 - Workflow definitions must be versioned.
+- The server assigns version numbers; they are not
+  client-authored JSON data (ADR-005).
 - Published versions must be immutable.
+- Draft versions cannot be executed. Starting an execution
+  pins an explicit published workflow version ID (ADR-005).
 - Each execution must reference the exact workflow version used.
 - Updating a workflow must not change historical executions.
+- When an execution starts, an immutable, secret-free
+  snapshot of the published workflow version is passed
+  as the Temporal workflow input (ADR-004).
+
+### Secrets in workflow data
+
+- Raw secrets must never be stored in workflow
+  snapshots, Temporal payloads or history, or
+  execution logs (ADR-004, ADR-011).
+- Secret storage and resolution are not part of the
+  MVP. Initial allowlisted activities do not require
+  credentials (ADR-011).
 
 ## 5. Execution Data
 
@@ -55,6 +85,14 @@ Audit records capture important security and
 administrative actions.
 
 Audit history is append-only from the application perspective.
+
+Approval outcomes are recorded in the Audit module (ADR-007):
+- Approval
+- Rejection, including the rejection reason
+- Approval timeout
+
+The Approvals module owns the approval decision itself.
+The Audit module owns the append-only audit record of it.
 
 ## 7. Temporal Persistence
 

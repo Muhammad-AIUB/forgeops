@@ -14,7 +14,6 @@ YAML import/export may be considered in the future.
 A workflow definition contains:
 
 - name
-- version
 - steps
 
 Each step contains:
@@ -22,11 +21,15 @@ Each step contains:
 - id
 - activity
 - inputs
-- dependsOn
+
+The version number is not part of the client-authored
+JSON. The server assigns workflow version numbers (ADR-005).
 
 ## 3. Execution Model
 
 MVP supports sequential workflow execution.
+Steps run in the order of the `steps` array.
+MVP definitions have no `dependsOn` field (ADR-006).
 
 Parallel execution, conditional branching and
 visual workflow builders are future improvements.
@@ -38,14 +41,21 @@ visual workflow builders are future improvements.
 - Each activity must validate its input.
 - Arbitrary shell commands are not allowed.
 - Activity implementations remain controlled by the Worker Runtime.
+- The Activity Registry defines the minimum approval
+  requirement of each activity. A workflow step may add
+  approval requirements but cannot lower or bypass the
+  Registry's minimum (ADR-008).
 
 ## 5. Validation
 
 - Workflow definitions must pass schema validation.
 - Step IDs must be unique.
-- Dependencies must reference valid steps.
+- A step that would weaken the Registry's minimum
+  approval requirement must be rejected (ADR-008).
 - Invalid definitions must not be executable.
 - Workflow versions must be immutable after publication.
+- Draft versions cannot be executed. Starting an execution
+  pins an explicit published workflow version ID (ADR-005).
 
 ## 6. Reliability
 

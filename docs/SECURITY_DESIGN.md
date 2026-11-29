@@ -24,6 +24,7 @@ Owner:
 - workflow:edit
 - workflow:read
 - execution:start
+- execution:read
 - execution:cancel
 - execution:approve
 - audit:read
@@ -35,10 +36,17 @@ Operator:
 
 ## 4. Approval Authorization
 
+Who may approve (ADR-009):
+
 - Starting an execution and approving an execution are separate permissions.
-- Sensitive operations require explicit approval.
-- Approval decisions must be recorded in the audit history.
-- Self-approval rules must be configurable before production use.
+- Only users with `execution:approve` (Owner) may approve or reject. Operators cannot approve.
+- A user cannot approve their own sensitive approval-required execution. The initiator is the execution's triggering user. This rule is fixed, not configurable.
+- An execution started by an Owner must be approved by a different Owner. If no other Owner approves it, the approval times out and the execution ends as TIMED_OUT (ADR-007).
+
+Approval requirements and outcomes:
+
+- Sensitive operations require explicit approval. The Activity Registry sets the minimum requirement; workflow steps may add to it but not weaken it (ADR-008).
+- Approval decisions, including rejection reasons, are recorded in the audit history (ADR-007).
 
 ## 5. API Security
 
@@ -58,7 +66,6 @@ Operator:
 ## 7. Future Improvements
 
 - OAuth authentication.
-- Multi-user support.
 - Organization-level permissions.
 - Multi-factor authentication.
 - SSO integration.

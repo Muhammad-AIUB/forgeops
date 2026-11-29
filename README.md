@@ -123,8 +123,8 @@ Modules communicate through explicit public interfaces. A module never reaches i
 
 The MVP is **multi-user**, with two roles:
 
-- **Owner** — creates and edits workflows, starts and cancels executions, reads execution status, approves sensitive executions, and reads audit records.
-- **Operator** — reads workflows, starts executions, and reads execution status.
+- **Owner** — creates, edits, and reads workflows, starts and cancels executions, reads execution status and history, approves sensitive executions, and reads audit records.
+- **Operator** — reads workflows, starts executions, and reads execution status and history.
 
 Approval rules in the MVP:
 

@@ -2,14 +2,18 @@
 
 ## 1. What is ForgeOps?
 
-ForgeOps is a self-hosted engineering operations
-platform designed to automate software delivery
-and infrastructure workflows.
+ForgeOps is a self-hosted engineering workflow
+orchestration platform. Its primary purpose is to
+define, run and govern engineering workflows
+reliably.
 
-It aims to bring deployment management,
-workflow orchestration, monitoring, and
-AI-assisted engineering operations into
-one unified platform.
+Engineering operations, such as deployment
+management and infrastructure tasks, are use cases
+that these workflows can support.
+
+ForgeOps is not a replacement for GitHub Actions.
+It works alongside existing tools and adds
+centralized orchestration, visibility and governance.
 
 ## 2. Problem Statement
 
@@ -41,11 +45,26 @@ The first version will focus on:
 - Handling failed executions safely.
 - Supporting retry mechanisms.
 - Providing a dashboard to inspect workflow runs.
+- Multiple users with Owner and Operator roles (ADR-009).
+- Creating and managing workflow definitions.
+- Server-assigned workflow versions; published
+  versions are immutable (ADR-005).
+- Each execution is pinned to a specific published
+  workflow version (ADR-005).
+- Sequential step execution in array order (ADR-006).
+- An Activity Registry of allowlisted activities with
+  minimum approval requirements (ADR-004, ADR-008).
+- Human approval for sensitive executions, with no
+  self-approval (ADR-007, ADR-009).
+- Execution status and history, and audit records.
 
 ## 5. Deployment Model
 
 ForgeOps will initially be developed as a
-single-user, self-hosted platform.
+self-hosted platform.
+
+The MVP is multi-user, with Owner and
+Operator roles (ADR-009).
 
 The architecture will maintain clear module
 boundaries and consider future multi-organization
@@ -60,8 +79,10 @@ ForgeOps will follow a risk-based approval model.
 - Sensitive operations may require human approval.
 - Destructive and critical operations must require
   explicit authorization.
-- Approval policies will be configurable
-  based on workflow requirements.
+- The Activity Registry defines minimum approval
+  requirements. Workflow definitions may add approval
+  requirements but cannot weaken or override the
+  Registry's minimum requirements (ADR-008).
 
 ## 7. Out of Scope for MVP
 
@@ -72,6 +93,23 @@ ForgeOps will follow a risk-based approval model.
 - Multi-organization functionality.
 - Enterprise billing system.
 - Advanced approval management.
+
+Future scope (each item needs its own design and,
+where it is an architecture change, an ADR):
+
+- Secret management and resolution (ADR-011).
+- DAG-based execution, parallel execution and
+  conditional branching (ADR-006).
+- Git webhook triggers.
+- Isolated execution environments for arbitrary
+  build and test workloads.
+- AI assistance, including AI-assisted workflow
+  creation and management.
+- Prometheus, Grafana, Loki and OpenTelemetry (ADR-019).
+- Public read-only demo.
+- Additional modules and integrations, such as
+  Organizations, Projects, Deployments, Integrations
+  and AI Gateway (ADR-002).
 
 ## 8. Product Principles
 
