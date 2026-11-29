@@ -35,6 +35,7 @@ Legend: ✅ implemented, tested and integrated in the local stack · 🟡 partia
 | `apps/worker-runtime` | 25 / 25 passed |
 | `apps/web` (Vitest + Testing Library) | 51 / 51 passed |
 | Full-stack smoke (`scripts/e2e-smoke.mjs`, real API + Temporal + workers + PostgreSQL) | 32 / 32 checks passed |
+| Playwright browser E2E (`npm run e2e -w @forgeops/web`, Chromium, real stack) | 12 / 12 passed — the brief's 14 journeys + rejection + logout |
 | Typecheck (`tsc --noEmit`) | api, worker-runtime, web, contracts clean |
 | Builds | all workspaces build; web bundle warning (640 kB single chunk) |
 | Migration parity test | migrations apply cleanly, idempotent, columns match the module schemas |
@@ -65,7 +66,7 @@ Open — low priority:
 
 - Draft id is stable across saves, so publish cannot detect another user's later save to the same draft (needs a draft revision field in the contract).
 - Web bundle is a single 640 kB chunk (no route-level code splitting yet).
-- Playwright browser E2E suite not written; browsers would have to be downloaded (owner approval needed). The full-stack HTTP smoke test covers the main journeys.
+- E2E runs leave their `e2e-` / `e2e-ui-` data in the local database (nothing is deleted). The per-account login limit (10 per 15 min) can trip if the smoke script and the browser suite run back to back as the same Owner.
 - One logical attempt per step; operator-started new attempts after a failure are not implemented (ADR-021 open point 8).
 - Worker Runtime replay cache is in memory; dispatch keys are local-development keys (ADR-021 open points 1–2).
 - PENDING approvals past `expiresAt` show as EXPIRED in reads before the interpreter expires them.
@@ -80,7 +81,6 @@ Open — low priority:
 
 ## Next exact tasks
 
-1. Owner decision on M4 and on downloading Playwright browsers.
+1. Owner decision on M4 (Worker Runtime isolation).
 2. Draft revision field for publish concurrency; route-level code splitting.
-3. Playwright UI E2E for the 14 brief journeys (after approval).
-4. Remaining low security items (L4, L6).
+3. Remaining low security items (L4, L6).
