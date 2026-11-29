@@ -106,7 +106,7 @@ Migrations: drizzle-kit generated SQL in `apps/api/drizzle/`, reviewed and appli
 - Session cookie `forgeops_session`: opaque 256-bit random token, SHA-256 hash stored, `HttpOnly`, `SameSite=Strict`, `Secure` when served over HTTPS (local HTTP dev sets `Secure` off — documented), idle 30 min, absolute 12 h (ADR-010).
 - CSRF: double-submit token. `GET /auth/csrf` sets a readable `forgeops_csrf` cookie; every non-GET request must send the same value in `X-CSRF-Token`.
 - Login rate limit: 5 attempts / minute / IP + email; generic error for unknown user and wrong password.
-- Password change revokes all other sessions. Deactivation and role change revoke the user's sessions.
+- Password change revokes all other sessions. Deactivation revokes all of the user's sessions. A role change takes effect on the user's next request, because every request re-reads the role from the database; sessions are not revoked.
 - Logs never contain passwords, tokens, cookies or the `Authorization`/`Cookie` headers (Pino redaction).
 
 ## 7. Orchestration (ADR-004, ADR-007, ADR-021)

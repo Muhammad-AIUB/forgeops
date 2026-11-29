@@ -315,6 +315,12 @@ export interface ExecutionLogDto {
   createdAt: string;
 }
 
+export interface ExecutionLogPageDto {
+  items: ExecutionLogDto[];
+  /** Pass as `afterId` to fetch newer entries; null when there are none yet. */
+  nextAfterId: string | null;
+}
+
 export const startExecutionRequestSchema = z.object({ workflowVersionId: uuid }).strict();
 export type StartExecutionRequest = z.infer<typeof startExecutionRequestSchema>;
 
