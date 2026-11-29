@@ -1,11 +1,14 @@
 import type { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { Test } from '@nestjs/testing';
 import { Algorithm, hash } from '@node-rs/argon2';
 import { Pool } from 'pg';
 import request from 'supertest';
 import type TestAgent from 'supertest/lib/agent';
 import { inject } from 'vitest';
 import { CSRF_HEADER, type MeDto, type Role } from '@forgeops/contracts';
-import { createApp } from '../../src/bootstrap';
+import { AppModule } from '../../src/app.module';
+import { configureApp } from '../../src/bootstrap';
 import { loadConfig, type AppConfig } from '../../src/common/config/config';
 
 export const TEST_PASSWORD = 'correct-horse-battery-staple';
@@ -27,10 +30,21 @@ export interface TestContext {
   close: () => Promise<void>;
 }
 
-/** Boots the real application (same bootstrap as production) against the test container. */
-export async function startTestApp(overrides: Record<string, string> = {}): Promise<TestContext> {
+export interface ProviderOverride {
+  provide: unknown;
+  useValue: unknown;
+}
+
+/**
+ * Boots the real application (same module graph and HTTP pipeline as production) against the test
+ * container. `providers` replaces injectables, e.g. a fake TemporalGateway for API-only tests.
+ */
+export async function startTestApp(overrides: Record<string, string> = {}, providers: ProviderOverride[] = []): Promise<TestContext> {
   const config = testConfig(overrides);
-  const app = await createApp(config);
+  let builder = Test.createTestingModule({ imports: [AppModule.forRoot(config)] });
+  for (const p of providers) builder = builder.overrideProvider(p.provide as never).useValue(p.useValue);
+  const moduleRef = await builder.compile();
+  const app = configureApp(moduleRef.createNestApplication<NestExpressApplication>({ bufferLogs: true, bodyParser: false }));
   await app.init();
   const pool = new Pool({ connectionString: config.DATABASE_URL, max: 2 });
   return {
