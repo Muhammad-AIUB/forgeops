@@ -1,0 +1,91 @@
+import type { INestApplication } from '@nestjs/common';
+import { Algorithm, hash } from '@node-rs/argon2';
+import { Pool } from 'pg';
+import request from 'supertest';
+import type TestAgent from 'supertest/lib/agent';
+import { inject } from 'vitest';
+import { CSRF_HEADER, type MeDto, type Role } from '@forgeops/contracts';
+import { createApp } from '../../src/bootstrap';
+import { loadConfig, type AppConfig } from '../../src/common/config/config';
+
+export const TEST_PASSWORD = 'correct-horse-battery-staple';
+
+export function testConfig(overrides: Record<string, string> = {}): AppConfig {
+  return loadConfig({
+    NODE_ENV: 'test',
+    LOG_LEVEL: 'silent',
+    DATABASE_URL: inject('databaseUrl'),
+    TEMPORAL_ENABLED: 'false',
+    LOGIN_RATE_LIMIT_PER_MINUTE: '1000',
+    ...overrides,
+  });
+}
+
+export interface TestContext {
+  app: INestApplication;
+  pool: Pool;
+  close: () => Promise<void>;
+}
+
+/** Boots the real application (same bootstrap as production) against the test container. */
+export async function startTestApp(overrides: Record<string, string> = {}): Promise<TestContext> {
+  const config = testConfig(overrides);
+  const app = await createApp(config);
+  await app.init();
+  const pool = new Pool({ connectionString: config.DATABASE_URL, max: 2 });
+  return {
+    app,
+    pool,
+    close: async () => {
+      await app.close();
+      await pool.end();
+    },
+  };
+}
+
+/** Removes all rows between test files. TRUNCATE bypasses the audit append-only row trigger by design. */
+export async function resetDatabase(pool: Pool): Promise<void> {
+  const { rows } = await pool.query<{ tablename: string }>(
+    `select tablename from pg_tables where schemaname = 'public'`,
+  );
+  if (rows.length === 0) return;
+  await pool.query(`TRUNCATE ${rows.map((r) => `"${r.tablename}"`).join(', ')} RESTART IDENTITY CASCADE`);
+}
+
+let hashCache: string | undefined;
+
+/** Inserts a user directly (test fixture only). All fixture users share TEST_PASSWORD. */
+export async function createUser(
+  pool: Pool,
+  input: { email: string; role: Role; displayName?: string; active?: boolean },
+): Promise<{ id: string; email: string }> {
+  hashCache ??= await hash(TEST_PASSWORD, { algorithm: Algorithm.Argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 });
+  const { rows } = await pool.query<{ id: string }>(
+    `insert into users (email, display_name, password_hash, role, active) values ($1, $2, $3, $4, $5) returning id`,
+    [input.email.toLowerCase(), input.displayName ?? input.email.split('@')[0], hashCache, input.role, input.active ?? true],
+  );
+  return { id: rows[0]!.id, email: input.email.toLowerCase() };
+}
+
+export interface Session {
+  agent: TestAgent;
+  csrf: string;
+  me: MeDto;
+}
+
+/** Returns a cookie-keeping agent with a CSRF token, logged in as the given user. */
+export async function login(app: INestApplication, email: string, password = TEST_PASSWORD): Promise<Session> {
+  const agent = request.agent(app.getHttpServer());
+  const csrfRes = await agent.get('/api/v1/auth/csrf').expect(200);
+  const csrf = (csrfRes.body as { csrfToken: string }).csrfToken;
+  const res = await agent.post('/api/v1/auth/login').set(CSRF_HEADER, csrf).send({ email, password });
+  if (res.status !== 200) throw new Error(`login failed: ${res.status} ${JSON.stringify(res.body)}`);
+  return { agent, csrf, me: res.body as MeDto };
+}
+
+/** Anonymous agent that already holds a CSRF token. */
+export async function anonymous(app: INestApplication): Promise<{ agent: TestAgent; csrf: string }> {
+  const agent = request.agent(app.getHttpServer());
+  const csrfRes = await agent.get('/api/v1/auth/csrf').expect(200);
+  return { agent, csrf: (csrfRes.body as { csrfToken: string }).csrfToken };
+}

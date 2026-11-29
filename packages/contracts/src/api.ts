@@ -1,0 +1,470 @@
+import { z } from 'zod';
+import type { Permission, Role } from './permissions';
+import { ROLES } from './permissions';
+import type { ApprovalStatus, ExecutionStatus, FailureCategory, LogLevel, StepStatus } from './execution';
+import { EXECUTION_STATUSES, APPROVAL_STATUSES } from './execution';
+import type { RiskLevel, ActivityInputField, ActivityRetryPolicy, ActivityAvailability } from './activity-registry';
+import { workflowDefinitionSchema, type DefinitionIssue, type WorkflowDefinition } from './workflow-definition';
+
+/**
+ * REST API contracts for /api/v1 (API_DESIGN.md, IMPLEMENTATION_PLAN.md §4).
+ * Request schemas are validated on the server; the frontend reuses them for form feedback.
+ * Dates are ISO-8601 strings.
+ */
+
+export const API_PREFIX = '/api/v1';
+export const CSRF_COOKIE = 'forgeops_csrf';
+export const CSRF_HEADER = 'x-csrf-token';
+export const SESSION_COOKIE = 'forgeops_session';
+export const IDEMPOTENCY_HEADER = 'idempotency-key';
+
+// ---------- Common ----------
+export interface ApiErrorBody {
+  statusCode: number;
+  code: string;
+  message: string;
+  details?: unknown;
+  requestId?: string;
+}
+
+export interface Page<T> {
+  items: T[];
+  page: number;
+  pageSize: number;
+  total: number;
+}
+
+export const paginationQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(20),
+});
+export type PaginationQuery = z.infer<typeof paginationQuerySchema>;
+
+const sortOrder = z.enum(['asc', 'desc']).default('desc');
+const uuid = z.string().uuid();
+const optionalSearch = z.string().trim().max(200).optional();
+
+// ---------- Identity ----------
+export interface UserDto {
+  id: string;
+  email: string;
+  displayName: string;
+  role: Role;
+  active: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
+export interface MeDto extends UserDto {
+  permissions: Permission[];
+  sessionExpiresAt: string;
+}
+
+export const emailSchema = z.string().trim().toLowerCase().email().max(254);
+export const passwordSchema = z
+  .string()
+  .min(12, 'Password must be at least 12 characters')
+  .max(256, 'Password must be at most 256 characters');
+export const displayNameSchema = z.string().trim().min(1).max(100);
+
+export const loginRequestSchema = z.object({ email: emailSchema, password: z.string().min(1).max(256) }).strict();
+export type LoginRequest = z.infer<typeof loginRequestSchema>;
+
+export const updateProfileRequestSchema = z.object({ displayName: displayNameSchema }).strict();
+export type UpdateProfileRequest = z.infer<typeof updateProfileRequestSchema>;
+
+export const changePasswordRequestSchema = z
+  .object({ currentPassword: z.string().min(1).max(256), newPassword: passwordSchema })
+  .strict()
+  .refine((v) => v.currentPassword !== v.newPassword, {
+    message: 'New password must differ from the current password',
+    path: ['newPassword'],
+  });
+export type ChangePasswordRequest = z.infer<typeof changePasswordRequestSchema>;
+
+export const createMemberRequestSchema = z
+  .object({ email: emailSchema, displayName: displayNameSchema, role: z.enum(ROLES), initialPassword: passwordSchema })
+  .strict();
+export type CreateMemberRequest = z.infer<typeof createMemberRequestSchema>;
+
+export const updateMemberRequestSchema = z
+  .object({ displayName: displayNameSchema.optional(), role: z.enum(ROLES).optional() })
+  .strict()
+  .refine((v) => v.displayName !== undefined || v.role !== undefined, { message: 'Nothing to update' });
+export type UpdateMemberRequest = z.infer<typeof updateMemberRequestSchema>;
+
+export const listMembersQuerySchema = paginationQuerySchema.extend({
+  q: optionalSearch,
+  role: z.enum(ROLES).optional(),
+  active: z.enum(['true', 'false']).optional(),
+});
+
+// ---------- Projects ----------
+export interface RepositoryMetadata {
+  provider: 'github' | 'gitlab' | 'bitbucket' | 'other';
+  url: string;
+  defaultBranch: string;
+}
+
+export interface ProjectDto {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  repository: RepositoryMetadata | null;
+  /** Always `not_configured` in the MVP: no external integration exists (ADR-022). */
+  integrationStatus: 'not_configured';
+  archived: boolean;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+}
+
+export const repositoryMetadataSchema = z
+  .object({
+    provider: z.enum(['github', 'gitlab', 'bitbucket', 'other']),
+    url: z.string().trim().url().max(500).refine((u) => u.startsWith('https://'), 'Repository URL must use https'),
+    defaultBranch: z.string().trim().min(1).max(100).regex(/^[A-Za-z0-9._\/-]+$/),
+  })
+  .strict();
+
+export const createProjectRequestSchema = z
+  .object({
+    name: z.string().trim().min(1).max(100),
+    slug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{1,62}$/, 'Slug must be 2–63 lowercase letters, digits or dashes'),
+    description: z.string().trim().max(2000).default(''),
+    repository: repositoryMetadataSchema.nullable().default(null),
+  })
+  .strict();
+export type CreateProjectRequest = z.input<typeof createProjectRequestSchema>;
+
+export const updateProjectRequestSchema = z
+  .object({
+    name: z.string().trim().min(1).max(100).optional(),
+    description: z.string().trim().max(2000).optional(),
+    repository: repositoryMetadataSchema.nullable().optional(),
+  })
+  .strict();
+export type UpdateProjectRequest = z.infer<typeof updateProjectRequestSchema>;
+
+export const listProjectsQuerySchema = paginationQuerySchema.extend({
+  q: optionalSearch,
+  archived: z.enum(['true', 'false', 'all']).default('false'),
+  sort: z.enum(['name', 'createdAt', 'updatedAt']).default('updatedAt'),
+  order: sortOrder,
+});
+
+// ---------- Activity Registry ----------
+export interface ActivityDto {
+  type: string;
+  version: number;
+  displayName: string;
+  description: string;
+  category: string;
+  risk: RiskLevel;
+  approvalRequired: boolean;
+  simulated: boolean;
+  timeoutSeconds: number;
+  retry: ActivityRetryPolicy;
+  availability: ActivityAvailability;
+  inputFields: ActivityInputField[];
+  inputJsonSchema: unknown;
+  resultJsonSchema: unknown;
+}
+
+export interface ActivityCatalogDto {
+  registryVersion: string;
+  items: ActivityDto[];
+}
+
+// ---------- Workflows ----------
+export type WorkflowVersionStatus = 'DRAFT' | 'PUBLISHED';
+
+export interface WorkflowSummaryDto {
+  id: string;
+  name: string;
+  description: string;
+  projectId: string | null;
+  projectName: string | null;
+  archived: boolean;
+  latestPublishedVersionId: string | null;
+  latestPublishedVersionNumber: number | null;
+  hasDraft: boolean;
+  stepCount: number;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+}
+
+export interface WorkflowVersionDto {
+  id: string;
+  workflowId: string;
+  status: WorkflowVersionStatus;
+  /** Assigned by the server on publish (ADR-005); null for drafts. */
+  versionNumber: number | null;
+  definition: WorkflowDefinition;
+  registryVersion: string | null;
+  createdAt: string;
+  createdBy: string;
+  publishedAt: string | null;
+  publishedBy: string | null;
+  changeNote: string | null;
+}
+
+export interface WorkflowDetailDto extends WorkflowSummaryDto {
+  draft: WorkflowVersionDto | null;
+  latestPublished: WorkflowVersionDto | null;
+}
+
+export const createWorkflowRequestSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    description: z.string().trim().max(2000).default(''),
+    projectId: uuid.nullable().default(null),
+  })
+  .strict();
+export type CreateWorkflowRequest = z.input<typeof createWorkflowRequestSchema>;
+
+export const updateWorkflowRequestSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120).optional(),
+    description: z.string().trim().max(2000).optional(),
+    projectId: uuid.nullable().optional(),
+  })
+  .strict();
+export type UpdateWorkflowRequest = z.infer<typeof updateWorkflowRequestSchema>;
+
+export const saveDraftRequestSchema = z.object({ definition: workflowDefinitionSchema }).strict();
+export type SaveDraftRequest = z.infer<typeof saveDraftRequestSchema>;
+
+export const publishVersionRequestSchema = z
+  .object({
+    /** Optimistic concurrency: the draft id the user reviewed. */
+    draftId: uuid,
+    changeNote: z.string().trim().max(500).optional(),
+  })
+  .strict();
+export type PublishVersionRequest = z.infer<typeof publishVersionRequestSchema>;
+
+export const duplicateWorkflowRequestSchema = z.object({ name: z.string().trim().min(1).max(120) }).strict();
+
+export interface DefinitionValidationDto {
+  valid: boolean;
+  issues: DefinitionIssue[];
+}
+
+export const listWorkflowsQuerySchema = paginationQuerySchema.extend({
+  q: optionalSearch,
+  projectId: uuid.optional(),
+  archived: z.enum(['true', 'false', 'all']).default('false'),
+  sort: z.enum(['name', 'createdAt', 'updatedAt']).default('updatedAt'),
+  order: sortOrder,
+});
+
+// ---------- Executions ----------
+export interface ExecutionSummaryDto {
+  id: string;
+  workflowId: string;
+  workflowName: string;
+  workflowVersionId: string;
+  versionNumber: number;
+  projectId: string | null;
+  status: ExecutionStatus;
+  triggeredBy: string;
+  triggeredByName: string;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  durationMs: number | null;
+  failureCategory: FailureCategory | null;
+  failureReason: string | null;
+  currentStepId: string | null;
+  stepCount: number;
+  completedStepCount: number;
+}
+
+export interface ExecutionStepDto {
+  stepId: string;
+  index: number;
+  name: string;
+  activityType: string;
+  activityVersion: number;
+  approvalRequired: boolean;
+  status: StepStatus;
+  attempt: number;
+  startedAt: string | null;
+  completedAt: string | null;
+  output: unknown;
+  failureCategory: FailureCategory | null;
+  failureReason: string | null;
+}
+
+export interface ExecutionDetailDto extends ExecutionSummaryDto {
+  steps: ExecutionStepDto[];
+  cancelRequestedBy: string | null;
+  cancelRequestedAt: string | null;
+  pendingApprovalId: string | null;
+}
+
+export interface ExecutionLogDto {
+  id: string;
+  executionId: string;
+  stepId: string | null;
+  level: LogLevel;
+  message: string;
+  createdAt: string;
+}
+
+export const startExecutionRequestSchema = z.object({ workflowVersionId: uuid }).strict();
+export type StartExecutionRequest = z.infer<typeof startExecutionRequestSchema>;
+
+export interface StartExecutionResponse {
+  executionId: string;
+  workflowVersionId: string;
+}
+
+export const listExecutionsQuerySchema = paginationQuerySchema.extend({
+  status: z.enum(EXECUTION_STATUSES).optional(),
+  workflowId: uuid.optional(),
+  projectId: uuid.optional(),
+  triggeredBy: uuid.optional(),
+  sort: z.enum(['createdAt', 'completedAt']).default('createdAt'),
+  order: sortOrder,
+});
+
+export const listExecutionLogsQuerySchema = z.object({
+  afterId: z.string().max(100).optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(200),
+});
+
+// ---------- Approvals ----------
+export interface ApprovalDto {
+  id: string;
+  executionId: string;
+  workflowId: string;
+  workflowName: string;
+  versionNumber: number;
+  stepId: string;
+  stepName: string;
+  activityType: string;
+  risk: RiskLevel;
+  simulated: boolean;
+  stepInputs: Record<string, unknown>;
+  requestedBy: string;
+  requestedByName: string;
+  status: ApprovalStatus;
+  requestedAt: string;
+  expiresAt: string;
+  decidedBy: string | null;
+  decidedByName: string | null;
+  decidedAt: string | null;
+  reason: string | null;
+  /** True when the current user may approve (Owner, not the initiator, still pending). */
+  canDecide: boolean;
+  cannotDecideReason: string | null;
+}
+
+export const listApprovalsQuerySchema = paginationQuerySchema.extend({
+  status: z.enum(APPROVAL_STATUSES).optional(),
+  executionId: uuid.optional(),
+});
+
+export const approveRequestSchema = z.object({ comment: z.string().trim().max(1000).optional() }).strict();
+export const rejectRequestSchema = z.object({ reason: z.string().trim().min(3, 'A rejection reason is required').max(1000) }).strict();
+
+// ---------- Audit ----------
+export interface AuditEventDto {
+  id: string;
+  occurredAt: string;
+  actorId: string | null;
+  actorName: string | null;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  outcome: 'success' | 'failure' | 'denied';
+  severity: 'info' | 'warning' | 'security';
+  requestId: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export const listAuditEventsQuerySchema = paginationQuerySchema.extend({
+  actorId: uuid.optional(),
+  action: z.string().max(100).optional(),
+  targetType: z.string().max(50).optional(),
+  targetId: z.string().max(100).optional(),
+  severity: z.enum(['info', 'warning', 'security']).optional(),
+  from: z.string().datetime().optional(),
+  to: z.string().datetime().optional(),
+});
+
+// ---------- Notifications ----------
+export const NOTIFICATION_KINDS = [
+  'execution.completed',
+  'execution.failed',
+  'approval.requested',
+  'approval.approved',
+  'approval.rejected',
+  'system.health',
+] as const;
+export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
+
+export interface NotificationDto {
+  id: string;
+  kind: NotificationKind;
+  title: string;
+  body: string;
+  /** In-app route, e.g. /executions/<id> or /approvals/<id>. */
+  link: string | null;
+  createdAt: string;
+  readAt: string | null;
+}
+
+export const listNotificationsQuerySchema = paginationQuerySchema.extend({
+  unread: z.enum(['true', 'false']).optional(),
+});
+
+// ---------- Dashboard ----------
+export interface DashboardSummaryDto {
+  generatedAt: string;
+  workflows: { total: number; active: number; archived: number };
+  executions: {
+    total: number;
+    byStatus: Record<ExecutionStatus, number>;
+    running: number;
+    succeeded: number;
+    failed: number;
+  };
+  pendingApprovals: number;
+  /** Daily counts for the last 14 days (UTC days). */
+  trend: Array<{ date: string; completed: number; failed: number; other: number }>;
+  recentExecutions: ExecutionSummaryDto[];
+  recentFailures: ExecutionSummaryDto[];
+  health: SystemHealthDto['status'];
+}
+
+// ---------- System ----------
+export type HealthStatus = 'healthy' | 'degraded' | 'unhealthy';
+
+export interface ComponentHealthDto {
+  name: 'database' | 'temporal' | 'control-plane-worker' | 'worker-runtime' | 'activity-registry';
+  status: 'up' | 'down' | 'unknown';
+  detail: string;
+  latencyMs: number | null;
+  checkedAt: string;
+}
+
+export interface SystemHealthDto {
+  status: HealthStatus;
+  components: ComponentHealthDto[];
+}
+
+export interface SystemInfoDto {
+  version: string;
+  commit: string | null;
+  nodeVersion: string;
+  environment: string;
+  registryVersion: string;
+  temporalNamespace: string;
+  /** Explicit statement that the deployment is a local development setup. */
+  deploymentNote: string;
+}

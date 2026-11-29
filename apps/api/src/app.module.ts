@@ -1,0 +1,48 @@
+import { DynamicModule, Module } from '@nestjs/common';
+import { APP_FILTER } from '@nestjs/core';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { LoggerModule } from 'nestjs-pino';
+import type { AppConfig } from './common/config/config';
+import { ConfigModule } from './common/config/config.module';
+import { DatabaseModule } from './common/database/database.module';
+import { HttpExceptionFilter } from './common/errors/http-exception.filter';
+import { loggerParams } from './common/logging/logger';
+import { AuditModule } from './modules/audit/audit.module';
+import { IdentityModule } from './modules/identity/identity.module';
+import { NotificationsModule } from './modules/notifications/notifications.module';
+import { SystemModule } from './system/system.module';
+import { ProjectsModule } from './modules/projects/projects.module';
+import { WorkflowModule } from './modules/workflow/workflow.module';
+import { ActivityRegistryModule } from './modules/activity-registry/activity-registry.module';
+import { ExecutionModule } from './modules/execution/execution.module';
+import { ApprovalsModule } from './modules/approvals/approvals.module';
+import { DashboardModule } from './dashboard/dashboard.module';
+import { OrchestrationModule } from './orchestration/orchestration.module';
+
+/** Root of the modular monolith. Business modules are listed explicitly (ADR-002, ADR-022). */
+@Module({})
+export class AppModule {
+  static forRoot(config: AppConfig): DynamicModule {
+    return {
+      module: AppModule,
+      imports: [
+        ConfigModule.forRoot(config),
+        LoggerModule.forRoot(loggerParams(config)),
+        ThrottlerModule.forRoot([{ name: 'login', ttl: 60_000, limit: config.LOGIN_RATE_LIMIT_PER_MINUTE }]),
+        DatabaseModule,
+        AuditModule,
+        NotificationsModule,
+        IdentityModule,
+        ProjectsModule,
+        WorkflowModule,
+        ActivityRegistryModule,
+        ExecutionModule,
+        ApprovalsModule,
+        OrchestrationModule,
+        DashboardModule,
+        SystemModule,
+      ],
+      providers: [{ provide: APP_FILTER, useClass: HttpExceptionFilter }],
+    };
+  }
+}

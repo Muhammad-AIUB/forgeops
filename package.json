@@ -1,0 +1,22 @@
+{
+  "name": "forgeops",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ForgeOps engineering workflow orchestration platform",
+  "workspaces": [
+    "packages/contracts",
+    "apps/api",
+    "apps/web",
+    "apps/worker-runtime"
+  ],
+  "engines": {
+    "node": ">=20.19.0 <21"
+  },
+  "scripts": {
+    "build": "npm run build -w @forgeops/contracts && npm run build -w @forgeops/api -w @forgeops/worker-runtime -w @forgeops/web",
+    "typecheck": "npm run build -w @forgeops/contracts && npm run typecheck --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "keys:generate": "node scripts/generate-dispatch-keys.mjs"
+  }
+}

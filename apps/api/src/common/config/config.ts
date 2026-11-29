@@ -1,0 +1,46 @@
+import { z } from 'zod';
+
+/**
+ * Process configuration, validated once at startup. Secrets (DATABASE_URL, key paths) are never logged
+ * and never returned by any API (SystemInfo exposes only the safe subset).
+ */
+const booleanString = z
+  .enum(['true', 'false'])
+  .transform((v) => v === 'true');
+
+const configSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  DATABASE_URL: z.string().min(1),
+  DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(50).default(10),
+  /** `Secure` cookie flag. Must be true behind HTTPS; false only for local HTTP development. */
+  COOKIE_SECURE: booleanString.default(false),
+  SESSION_IDLE_MINUTES: z.coerce.number().int().min(1).default(30),
+  SESSION_ABSOLUTE_HOURS: z.coerce.number().int().min(1).default(12),
+  LOGIN_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(5),
+  TEMPORAL_ADDRESS: z.string().default('localhost:7233'),
+  TEMPORAL_NAMESPACE: z.string().default('default'),
+  /** When false the API runs without Temporal (execution start returns 503). Used by API-only tests. */
+  TEMPORAL_ENABLED: booleanString.default(true),
+  WORKER_RUNTIME_URL: z.string().url().default('http://127.0.0.1:4100'),
+  DISPATCH_PRIVATE_KEY_PATH: z.string().default('../../.secrets/control-plane-ed25519.pem'),
+  WORKER_RUNTIME_PUBLIC_KEY_PATH: z.string().default('../../.secrets/worker-runtime-ed25519.pub.pem'),
+  APPROVAL_TIMEOUT_SECONDS: z.coerce.number().int().min(60).default(24 * 60 * 60),
+  APP_VERSION: z.string().default('0.1.0'),
+  GIT_COMMIT: z.string().optional(),
+});
+
+export type AppConfig = z.infer<typeof configSchema>;
+
+export const APP_CONFIG = Symbol('APP_CONFIG');
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const parsed = configSchema.safeParse(env);
+  if (!parsed.success) {
+    // Report field names only; never echo values (they may be secrets).
+    const fields = parsed.error.issues.map((i) => i.path.join('.')).join(', ');
+    throw new Error(`Invalid configuration: ${fields}`);
+  }
+  return parsed.data;
+}
