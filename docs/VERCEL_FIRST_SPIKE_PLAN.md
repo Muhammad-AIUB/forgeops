@@ -328,12 +328,92 @@ A criterion is **Pass** only if it was observed and recorded. Anything not obser
 | Resource | Cost | Limits / conditions |
 |---|---|---|
 | Temporal CLI dev server, TypeScript SDK test environment | No service fee; runs locally [Estimate: licence and cost are not stated on the pages checked] | Development only, not production [Verified] |
-| Local PostgreSQL via Testcontainers (ADR-018) | No service fee | Needs a local container runtime. Its licence must allow $0 use for this project (Q5) [Not verified]. |
+| Local PostgreSQL via Testcontainers (ADR-018) | No service fee | Runs on Rancher Desktop with the dockerd (moby) engine (Q5 decided, §7.1). |
+| Rancher Desktop | No price, subscription or paid tier on the official pages. Apache-2.0 open source [Verified]. An explicit "free of charge" statement was not found [Not verified]. | Local only. Docker Desktop is **not** required. |
 | Vercel Hobby | $0. Pauses instead of billing [Verified] | Personal / non-commercial use only [Verified] (Q1). 300 s max duration, 1M invocations, 4 Active CPU-hours per month, 1-hour log retention [Verified]. Decline any trial. |
 | Neon Free | $0. No card [Verified] | 100 CU-hours per project per month, 1 GB per project, 6-hour history, auto-suspend after 5 min. Suspends instead of billing [Verified]. |
 | GitHub | Owner's existing account | — |
 
-**Not used (paid or needs billing):** Temporal Cloud, Vercel Pro, Render, Fly.io, paid database plans, any trial credit.
+**Not used (paid or needs billing):** Temporal Cloud, Vercel Pro, Render, Fly.io, paid database plans, any trial credit, Docker Desktop.
+
+### 7.1 Local container runtime — Rancher Desktop with dockerd (moby) (Q5)
+
+**Decision (P3-K):** Rancher Desktop with the **dockerd (moby)** container engine.
+
+**Status:** Q5 resolved. **Installation: pending. Runtime verification: pending. Testcontainers smoke test (S0): pending.** Nothing has been installed or tested.
+
+#### Why dockerd (moby) and not containerd
+- With **containerd**, Rancher Desktop provides containers through `nerdctl` and containerd namespaces. It does **not** expose a Docker-compatible API [Verified].
+- Rancher Desktop's own Testcontainers guide says containerd mode "will not work with Testcontainers" [Verified].
+- With **dockerd (moby)**, Rancher Desktop "enables the Docker API and the use of the Docker CLI" [Verified]. Testcontainers needs exactly that API.
+- Only one engine runs at a time [Verified].
+
+#### Windows prerequisites
+
+| Prerequisite | Requirement | Source status |
+|---|---|---|
+| Windows version | Windows 11, Home edition included, with latest updates; or Windows Server 2025. **Windows 10 is not listed** on the current page. | [Verified] |
+| WSL | Windows Subsystem for Linux must be installed **before** running the Rancher Desktop installer. Only **WSL 2** distributions are supported. | [Verified] |
+| Hardware virtualization | The machine must have virtualization capabilities, and they must be enabled in firmware. | [Verified] that it is required. How to enable it depends on the machine. |
+| Resources | 8 GB RAM and 4 CPUs recommended. No hard minimum is stated. | [Verified] |
+| Network | A persistent internet connection is required. It is also needed to pull container images. | [Verified] |
+| Conflicts | Docker Desktop may be installed alongside, but must **not** run at the same time. A leftover Docker Desktop CLI context can interfere. | [Verified] for running together; the context issue is reported in a community issue only [Not verified] |
+
+The owner's machine reports Windows 11 Pro (build 10.0.26100). This comes from the session environment and has not been checked against Rancher Desktop's "latest updates" requirement.
+
+#### Native PowerShell Docker API configuration
+With the moby engine on native Windows, Rancher Desktop's Testcontainers guide sets one variable [Verified]:
+
+```powershell
+$env:DOCKER_HOST = "npipe:////./pipe/docker_engine"
+```
+
+- **Scope:** this sets the variable for the current PowerShell session only. Making it persistent is the owner's choice. Do not store it in the repository.
+- **Other variables:** per the same guide, no other variables are needed on native Windows, and container ports are reachable on `localhost` [Verified]. Leave `TESTCONTAINERS_HOST_OVERRIDE` and `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE` unset unless the smoke test shows a need.
+- **Testcontainers for Node:** its source has a Windows named-pipe strategy that defaults to `npipe:////./pipe/docker_engine` [Verified in source code, not in documentation]. That this works with Rancher Desktop is an inference [Not verified]. How Node parses a custom `npipe://` value in `DOCKER_HOST` is [Not verified].
+- **Version note:** the Rancher Desktop guide recommends Testcontainers 2.0 or later to avoid a "client version 1.32 is too old" error. It does not say which language library this applies to [Not verified for Node].
+
+#### Verifying the runtime (owner runs manually; not yet run)
+
+| Command | Expected result if the runtime is ready |
+|---|---|
+| `docker version` | Shows both a **Client** and a **Server** section. A missing Server section means the CLI cannot reach dockerd. |
+| `docker info` | Reports server details without an error. The OS or kernel information shows the Rancher Desktop VM rather than Docker Desktop. |
+| `docker ps` | Returns a table header, possibly empty, without an error. |
+
+If any command fails:
+1. Confirm the engine is **dockerd (moby)**, not containerd.
+2. Confirm Rancher Desktop has finished starting.
+3. Confirm `$env:DOCKER_HOST` is set in this PowerShell session.
+4. Confirm Docker Desktop is not running.
+
+#### S0 — Testcontainers compatibility smoke test (prerequisite, pending)
+
+S0 must **pass before** any experiment that uses Testcontainers PostgreSQL: E4, E5a, E6, E7a, E8-L and the parts of E2-L, E3-L and E5b that use the local database.
+
+**Classification:** Locally Verified. **Current status:** Not Yet Tested.
+
+Steps, written on the temporary spike branch, never merged into `main`:
+1. From native PowerShell, with `DOCKER_HOST` set as above, a minimal Testcontainers test starts a PostgreSQL container.
+2. It connects on the mapped `localhost` port and runs `SELECT 1`.
+3. It stops the container. Testcontainers' cleanup container (Ryuk) removes leftovers.
+4. Run it twice in a row to confirm repeatability.
+
+Pass when:
+- the container starts and the query returns 1;
+- `docker ps -a` afterwards shows no leftover test containers;
+- no extra environment variables were needed, or any that were needed are recorded as a finding;
+- the Testcontainers library version and the Rancher Desktop version are recorded.
+
+If it fails, record the error and treat all dependent experiments as **Blocked by S0**. A paid or alternative runtime is **not** used as a substitute without an owner decision.
+
+#### Optional resource setting
+Kubernetes can be turned off in Rancher Desktop (Preferences → Kubernetes → uncheck "Enable Kubernetes") to run only the container engine with lower resource use [Verified]. The spike does not need Kubernetes.
+
+#### Known Windows caveats [Verified, Rancher Desktop FAQ and troubleshooting]
+- After hibernation, WSL can make Rancher Desktop unresponsive. Workaround: `wsl --shutdown`, restart the LxssManager service, then restart Rancher Desktop.
+- A subnet or route conflict error is fixed with `wsl --shutdown`. This stops all WSL distros.
+- Containers that reach host services through `host.docker.internal` may need a firewall rule on the "vEthernet (WSL)" interface.
 
 ---
 
@@ -341,7 +421,7 @@ A criterion is **Pass** only if it was observed and recorded. Anything not obser
 
 | Account | Owner action | Credentials | Stored in |
 |---|---|---|---|
-| Local machine | Install Temporal CLI and a container runtime (Q5) | Test-only local values | Local, git-ignored env file; never committed |
+| Local machine | Install Temporal CLI, and Rancher Desktop with the dockerd (moby) engine (§7.1). No account or sign-in is needed for Rancher Desktop [Not verified]. | Test-only local values | Local, git-ignored env file; never committed |
 | Vercel (Hobby) — only if Q1 is confirmed | Use Hobby. **No billing; decline trials** | — | — |
 | Neon (Free) — only if Q1 is confirmed | One spike project; no card | Runtime role and migration role | Runtime role as a Vercel Secret env var; migration role used locally only |
 | GitHub | Temporary spike branch, never merged into `main` (Q4 decided) | Vercel Git integration | — |
@@ -365,6 +445,7 @@ Rules:
 | ADR-021 protocol open points (keys, expiry, schema location) | Prototype choices could be mistaken for decisions | Record every prototype choice as a finding for owner approval; do not treat it as decided. |
 | Spike code becomes de facto design | Undecided architecture slips in | Code stays outside the main line; only a results report comes back. |
 | Credentials leak in logs | Exposure | Check logs; delete or rotate immediately. |
+| Rancher Desktop + Testcontainers does not work on this machine | Database-dependent experiments cannot run | S0 runs first. On failure, record the error, mark dependent experiments Blocked by S0, and ask the owner. No paid runtime is substituted. |
 
 **Cleanup:**
 1. Delete the Vercel spike project and the Neon spike project, if they were created.
@@ -375,25 +456,29 @@ Rules:
 
 ## 10. Questions to decide before execution
 
-| # | Question | Blocks |
-|---|---|---|
-| # | Question | Status (P3-I) | Blocks |
+| # | Question | Status (P3-I / P3-K) | Blocks |
 |---|---|---|---|
 | Q1 | Does this spike qualify as personal / non-commercial use under the Vercel Hobby terms? | **Decided with a condition:** Hobby tests are limited to personal, non-commercial experimentation, subject to the terms. If the project use does not qualify, E1, E8-F and E9 are marked **Blocked**. | E1, E8-F, E9 |
 | Q2 | Production hosting under $0 and no VPS | **Open.** Production deployment feasibility is unresolved. Temporal stays the preferred engine for now. | Production planning, not the local spike |
 | Q3 | Worker Runtime isolation model | **Decided:** Worker Runtime outside Temporal (ADR-021) | — |
 | Q4 | Spike code location | **Decided:** temporary Git branch, never merged into `main` | — |
-| Q5 | Local container runtime for Testcontainers PostgreSQL, with a licence that fits $0 | **Open** | Local setup |
+| Q5 | Local container runtime for Testcontainers PostgreSQL, with a licence that fits $0 | **Decided (P3-K):** Rancher Desktop with dockerd (moby) (§7.1). Installation, runtime verification and smoke test S0 are **pending**. | Database-dependent experiments, until S0 passes |
 | Q6 | Database driver pattern for E9 | **Open** | E9 |
 | Q7 | Test approval timeout for E6 | **Decided:** **2 minutes**, for the spike only | — |
 | Q8 | Worker code pinning | **Decided:** mandatory for future production deployment. Local validation (E7b/C19) is separate and may be Inconclusive. | — |
-| Q9 | Product positioning | **Decided:** the product must not claim to be self-hosted under the proposed managed-service architecture. Positioning documents are not yet updated. | Follow-up documentation task |
+| Q9 | Product positioning | **Decided:** the product must not claim to be self-hosted under the proposed managed-service architecture. README, PRODUCT_VISION, MODULE_BOUNDARIES and CLAUDE.md were updated (commit 1e0e540). | — |
 | Q10 | Temporal UI exposure | **Decided:** local/private only, never publicly exposed (ADR-017, reaffirmed) | — |
 
 ### Readiness for local execution
-- **Ready once Q5 is answered:**
+- **All planning questions for the local spike are answered.** Q3, Q4, Q5 and Q7 are decided.
+- **Before execution, the owner must:**
+  1. install and configure Rancher Desktop (dockerd/moby);
+  2. run the three verification commands;
+  3. then S0 must pass (§7.1).
+- **Ready after S0 passes:**
   - E2-L, E3-L, E4, E5a, E5b, E6, E7a, E7b and E8-L;
   - C13 and C27, through the ADR-021 prototype.
+- **Parts that do not need the local database** (for example Temporal-only checks in E2-L and E3-L) can start once the Temporal CLI is installed.
 - **Ready only if Q1's condition holds (and Q6 for E9):** E1, E8-F and E9. Otherwise they are Blocked.
 - **Never ready at $0:** every item marked Blocked — Paid Service Required.
 
@@ -415,6 +500,21 @@ Rules:
 - https://render.com/pricing
 - https://docs.fly.io/about/free-plan
 - https://docs.fly.io/about/pricing
+
+**Local container runtime (Rancher Desktop, Testcontainers)**
+- https://rancherdesktop.io/
+- https://github.com/rancher-sandbox/rancher-desktop
+- https://docs.rancherdesktop.io/getting-started/installation/
+- https://docs.rancherdesktop.io/ui/preferences/container-engine/general
+- https://docs.rancherdesktop.io/ui/preferences/kubernetes
+- https://docs.rancherdesktop.io/how-to-guides/using-testcontainers/
+- https://docs.rancherdesktop.io/references/bundled-utilities/
+- https://docs.rancherdesktop.io/faq/
+- https://docs.rancherdesktop.io/troubleshooting-tips/
+- https://node.testcontainers.org/supported-container-runtimes/
+- https://node.testcontainers.org/configuration/
+- https://github.com/testcontainers/testcontainers-node/blob/main/packages/testcontainers/src/container-runtime/strategies/npipe-socket-strategy.ts
+- https://github.com/rancher-sandbox/rancher-desktop/issues/4457 (community issue, not official docs)
 
 **Local Temporal**
 - https://docs.temporal.io/cli/server
