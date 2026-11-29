@@ -6,7 +6,7 @@
   <p>
     <img alt="Project status" src="https://img.shields.io/badge/status-early%20planning-orange" />
     <img alt="Architecture" src="https://img.shields.io/badge/architecture-modular%20monolith-blue" />
-    <img alt="Backend" src="https://img.shields.io/badge/backend-TypeScript%20%7C%20NestJS-3178C6" />
+    <img alt="Backend" src="https://img.shields.io/badge/backend-TypeScript%20%7C%20NestJS%2011-3178C6" />
     <img alt="Deployment model" src="https://img.shields.io/badge/deployment-self--hosted-64748b" />
   </p>
   <p><em>Concept visuals are illustrative; they are not screenshots of a running product.</em></p>
@@ -20,14 +20,16 @@ Engineering teams often manage deployments, scheduled jobs, infrastructure check
 
 **ForgeOps is being designed to bring those workflows under one self-hosted, auditable system.** Teams will be able to define repeatable workflows, run them through durable workers, inspect every execution, and require human approval before sensitive actions.
 
-ForgeOps is an engineering platform concept—not just an AI chat interface. Its core value is reliable workflow execution, integration boundaries, observability, and operational control. AI is an optional assistant within those guardrails.
+ForgeOps is an engineering workflow orchestration platform, not a GitHub Actions clone and not just an AI chat interface. Its core value is reliable workflow execution, integration boundaries, observability, and operational control. AI is an optional assistant within those guardrails, planned for a later stage.
 
 ## What ForgeOps is intended to do
+
+The long-term product vision is below. The [MVP scope](#mvp-scope) section says which parts the first release covers.
 
 - **Orchestrate engineering workflows** — trigger workflows from events, schedules, or manual requests.
 - **Coordinate deployment tasks** — connect source control, build steps, container tooling, deployment targets, and post-deployment checks.
 - **Make operations observable** — provide execution history, status, logs, failure context, and audit events.
-- **Support controlled automation** — use policies and human approval gates for sensitive operations.
+- **Support controlled automation** — require human approval for sensitive operations, with approval rules that workflow authors cannot weaken.
 - **Integrate with existing tools** — connect Git providers, container infrastructure, databases, and monitoring systems through explicit adapters.
 - **Add AI assistance responsibly** — summarize incidents, search operational runbooks, and suggest next steps without giving an LLM unrestricted access to production systems.
 
@@ -40,26 +42,52 @@ The goal is to explore real software-engineering problems beyond basic CRUD scre
 - durable execution and workflow state;
 - retries, timeouts, idempotency, and failure recovery;
 - clear module boundaries and dependency rules;
-- secure credential handling and least-privilege access;
+- least-privilege access and keeping secrets out of logs, API responses, and workflow history;
 - human-in-the-loop approvals and auditability;
 - worker isolation, horizontal scaling, and observability;
 - safe integration of AI into deterministic systems.
 
 These are the engineering concerns the project intends to demonstrate as implementation progresses.
 
+## MVP scope
+
+The first release is deliberately small. It is defined by the accepted [Architecture Decision Records](docs/adr/README.md).
+
+**In the MVP**
+
+- A modular monolith API with five business modules: **Identity, Workflow, Execution, Approvals, Audit**.
+- A separate **Worker Runtime** process that runs only allowlisted activities.
+- Versioned, immutable workflow definitions. The server assigns version numbers, and each execution is pinned to one published version.
+- Sequential steps, run in the order they appear in the definition.
+- Durable execution through a generic Temporal workflow interpreter, with retries, timeouts, and failure recovery.
+- Human approval for sensitive steps, with **Owner** and **Operator** roles and no self-approval.
+- Audit records for privileged actions, approvals, rejections, and approval timeouts.
+- Local email and password login with server-side sessions.
+- Structured logs, health checks, and a private Temporal UI for diagnosis.
+- Single-server deployment with Docker Compose.
+
+**Not in the MVP** (future scope; each needs its own design and approval)
+
+- Secret storage and resolution, and any activity that needs credentials.
+- Additional modules such as Organizations, Projects, Deployments, Integrations, and AI Gateway.
+- Step dependency graphs (DAGs).
+- Prometheus, Grafana, Loki, and OpenTelemetry.
+- The public read-only demo and AI assistance.
+
 ## Proposed architecture
 
-ForgeOps is planned around a **Modular Monolith Control Plane with a separately scalable Execution Plane**.
+ForgeOps is planned around a **Modular Monolith Control Plane with a separate Worker Runtime**.
 
-- The **Control Plane** owns identity, organizations, projects, workflow definitions, integration configuration, policies, approvals, and audit records.
-- **Temporal** is planned for durable workflow orchestration, including persisted workflow state, retries, timers, and recovery.
-- The **Execution Plane** runs isolated workers for deployment, monitoring, backup, and AI-assisted analysis tasks.
-- **PostgreSQL** is the primary relational data store. Modules will have logical ownership of their data even when they share one database instance.
-- External systems are accessed through adapters rather than allowing business modules to depend directly on vendor-specific implementations.
+- The **Control Plane** is one API process (NestJS) containing the five MVP business modules. Each module owns its own tables and exposes a public interface. Modules never query another module's tables, and there are no foreign keys between tables owned by different modules.
+- The **Worker Runtime** is a **separate process, not a business module**. It executes allowlisted activities from the Activity Registry and owns no business data. It never accesses the ForgeOps database or module repositories. Worker results return through a Control Plane Task Queue, where an API-side activity records them through the Execution module's public interface.
+- **Temporal** provides durable workflow orchestration. A generic workflow interpreter runs each execution from an immutable, secret-free snapshot of the published workflow definition. Only the Execution module talks to Temporal.
+- **PostgreSQL** stores application data. ForgeOps and Temporal share one PostgreSQL container but use separate logical databases and separate database users, so ForgeOps migrations cannot touch Temporal's data.
+- **Caddy** is the single public entry point. It serves the frontend's static files, proxies the API, and handles HTTPS automatically. The Temporal UI is not exposed through Caddy.
+- External systems will be accessed through adapters rather than letting business modules depend directly on vendor-specific implementations.
 
 ![ForgeOps proposed system architecture](docs/assets/architecture-overview.svg)
 
-*Figure: proposed architecture. This is a design target, not a running deployment.*
+*Figure: early concept of the architecture. This is a design target, not a running deployment. The figure predates the accepted ADRs and still shows modules outside the MVP and encrypted credential storage; where it differs from this README or the ADRs, the ADRs apply.*
 
 ### Why a Modular Monolith first?
 
@@ -67,80 +95,115 @@ A modular monolith keeps the initial system straightforward to build, test, and 
 
 If a module later needs independent scaling or release cycles, it can be extracted into a service using the boundaries and interfaces established from the beginning. The plan is **not** to split everything into microservices prematurely.
 
+The Worker Runtime is the one part that runs as its own process from the start, because activity execution should be isolated from the API and scaled separately.
+
 ### Planned workflow lifecycle
 
 ![ForgeOps planned workflow lifecycle](docs/assets/workflow-run-lifecycle.svg)
 
-## Planned modules
+*Figure: early concept of the workflow lifecycle. It labels a rejected approval as "run not started"; under the accepted ADRs, a rejected approval ends the execution as `FAILED` and no later steps run.*
+
+## MVP modules
 
 | Module | Responsibility |
 |---|---|
-| Identity | Authentication, users, sessions, and access identity |
-| Organizations | Organization membership, roles, and tenant boundaries |
-| Projects | Repositories, environments, and project-level configuration |
-| Workflows | Workflow definitions, versions, triggers, and run coordination |
-| Deployments | Build/deploy operations and deployment state |
-| Integrations | Adapters for Git providers, container platforms, and external tools |
-| AI Gateway | Provider abstraction, model routing, and AI request policies |
-| Approvals | Human approval for protected or high-impact actions |
-| Audit | Append-oriented activity and execution records |
+| Identity | Users, Owner and Operator roles, authentication, and sessions |
+| Workflow | Workflow definitions and server-assigned, immutable published versions |
+| Execution | Execution state, starting runs on a pinned workflow version, and all communication with Temporal |
+| Approvals | Recording approval decisions for sensitive steps and passing them to Execution |
+| Audit | Append-oriented records of privileged actions and execution events |
 
-Modules will communicate through explicit public interfaces or events. A module should not reach into another module's repositories or tables directly. A shared PostgreSQL instance does **not** mean shared ownership of every table.
+**Worker Runtime (separate process, not a business module):** runs allowlisted activities on behalf of the Temporal interpreter. It has no database access and returns results through the Control Plane Task Queue.
+
+Modules communicate through explicit public interfaces. A module never reaches into another module's repositories or tables. A shared PostgreSQL instance does **not** mean shared ownership of every table. Any module beyond these five requires a new ADR.
+
+## Users, roles, and approvals
+
+The MVP is **multi-user**, with two roles:
+
+- **Owner** — creates and edits workflows, starts and cancels executions, approves sensitive executions, and reads audit records.
+- **Operator** — reads workflows, starts executions, and reads execution status.
+
+Approval rules in the MVP:
+
+- The **Activity Registry** sets the minimum approval requirement for each activity. A workflow step may add approval requirements but can never weaken them.
+- A user **cannot approve their own** sensitive, approval-required execution. Approval needs a second eligible user.
+- A **rejected** approval ends the execution as `FAILED`; no later steps run, and the rejection reason is audited.
+- An approval that is not given in time ends the execution as `TIMED_OUT`, and an audit event is recorded.
+
+Approvals records the decision and calls the Execution module, which signals Temporal.
+
+## Secrets in the MVP
+
+Secret storage and resolution are **not** part of the MVP. The first allowlisted activities are chosen so that they need no credentials, and raw secrets are never placed in workflow inputs, Temporal history, or logs. Credentialed activities and secret management (storage, injection, rotation) are future work and require their own design and ADR first.
 
 ## AI integration philosophy
 
-AI should assist operators, not become an unrestricted production administrator.
+AI assistance is **future scope**, not part of the MVP. When it is added, AI should assist operators, not become an unrestricted production administrator.
 
-Planned capabilities include incident summarization, log interpretation, runbook retrieval, and proposed remediation steps. Any action that changes infrastructure will pass through explicit permissions, allow-listed operations, and approval policies where appropriate.
+Planned capabilities include incident summarization, log interpretation, runbook retrieval, and proposed remediation steps. Any action that changes infrastructure will pass through explicit permissions, allowlisted operations, and approval requirements.
 
 Provider access will be designed behind an adapter layer. Depending on the provider's supported authentication model, a user may connect an officially supported account flow, supply their own API credentials, or use a locally hosted model. A consumer AI subscription will **not** be assumed to include API access, and ForgeOps will not bypass provider authentication or billing rules.
 
 ## Public demo experience
 
-A recruiter or reviewer should be able to understand the product without creating an account. The intended public demo will be read-only and use seeded sample data to show example workflows, execution history, and architecture concepts.
+The public demo is **future scope**. A recruiter or reviewer should be able to understand the product without creating an account. The intended demo will be read-only and use seeded sample data to show example workflows, execution history, and architecture concepts.
 
-The demo environment will be isolated from real credentials, customer data, and infrastructure execution. It is a planned feature and is not available yet.
+The demo environment will be isolated from real credentials, customer data, and infrastructure execution. It is not available yet.
 
-## Proposed technology stack
+## Technology stack
 
-| Area | Planned technology | Purpose |
+The MVP stack below follows the accepted ADRs.
+
+| Area | Technology | Purpose |
 |---|---|---|
-| Web application | Next.js + TypeScript | Dashboard and public demo |
-| Backend | NestJS + TypeScript | Modular Monolith Control Plane |
-| Database | PostgreSQL | Relational and operational data |
-| Workflow orchestration | Temporal | Durable, long-running workflows |
-| Containers | Docker | Local development and worker packaging |
-| Reverse proxy | Nginx | Routing and TLS termination in self-hosted deployments |
-| Testing | Vitest/Jest + Playwright | Unit, integration, and browser-level tests |
-| Observability | Prometheus, Grafana, and structured logs | Metrics and operational visibility |
+| Language | TypeScript | Backend, worker, and frontend code |
+| Backend | NestJS 11 + Express adapter | Modular Monolith Control Plane API |
+| Frontend | React + Vite (single-page application) | Operator dashboard, built to static files served by Caddy |
+| ORM | Drizzle ORM | TypeScript table schemas and migrations, per module |
+| Database | PostgreSQL | Application data; Temporal uses a separate logical database in the same container |
+| Workflow orchestration | Temporal | Durable, long-running workflow execution |
+| Authentication | Database-backed sessions, Argon2id password hashing | Revocable sessions with server-side idle (30 min) and absolute (12 h) expiry |
+| Reverse proxy | Caddy | Single public entry point with automatic HTTPS |
+| Containers | Docker + Docker Compose | Local development and single-server deployment |
+| Testing | Vitest, Temporal testing utilities, Testcontainers (PostgreSQL), Playwright | Unit/integration, workflow, real-database, and browser end-to-end tests |
 
-The stack is a proposal and may evolve as implementation decisions are validated. Additional infrastructure (for example, Redis or a separate message broker) will only be introduced when a concrete requirement justifies it.
+### Observability (phased)
+
+| Phase | Tools |
+|---|---|
+| MVP | Pino structured JSON logs, health checks, and the Temporal UI (private: localhost or private network via SSH tunnel, never exposed through Caddy) |
+| Later phase (not MVP; timing not decided) | Prometheus, Grafana, Loki, OpenTelemetry |
+
+Additional infrastructure (for example, Redis or a separate message broker) will only be introduced when a concrete requirement justifies it.
 
 ## Roadmap
 
-| Stage | Outcome | Status |
-|---|---|---|
-| 1. Product foundation | Product specification, architecture diagrams, and architecture decision records | Planned |
-| 2. Backend foundation | NestJS app, module boundaries, database migrations, health endpoint | Planned |
-| 3. Workflow core | Versioned workflow definitions, durable runs, retries, and execution history | Planned |
-| 4. First integration | Git webhook trigger and a Docker-based sandbox worker | Planned |
-| 5. Safe operations | Approval gates, permissions, audit events, and secret handling | Planned |
-| 6. Public demo | Isolated, read-only demo with seeded workflows and sample execution history | Planned |
-| 7. AI assistance | Provider adapters, incident summaries, and runbook retrieval | Planned |
-| 8. Production hardening | Load tests, recovery tests, observability, and deployment guides | Planned |
+| Stage | Outcome | Scope | Status |
+|---|---|---|---|
+| 1. Product foundation | Product specification, architecture documents, and architecture decision records | Documentation | In progress |
+| 2. Backend foundation | NestJS app, module boundaries, Drizzle migrations, health endpoint | MVP | Planned |
+| 3. Workflow core | Versioned workflow definitions, generic interpreter, durable runs, retries, and execution history | MVP | Planned |
+| 4. First integration | Git webhook trigger and a Docker-based sandbox worker | Not yet decided (MVP activities must not need credentials) | Planned |
+| 5. Safe operations | Multi-user roles, approval gates, self-approval prevention, and audit events | MVP | Planned |
+| 6. Public demo | Isolated, read-only demo with seeded workflows and sample execution history | Future | Planned |
+| 7. AI assistance | Provider adapters, incident summaries, and runbook retrieval | Future | Planned |
+| 8. Production hardening | Secret management, full observability stack, load and recovery tests, and deployment guides | Future | Planned |
 
 ## Engineering principles
 
 1. **Human-led development:** architecture and scope are decided deliberately; AI coding tools assist with bounded tasks.
 2. **Small, reviewable changes:** each feature should have a defined scope, tests, and a reviewable pull request.
 3. **Reliability over happy-path demos:** test retries, duplicate events, worker restarts, and partial failures.
-4. **Secure by design:** least privilege, encrypted secrets, redacted logs, and auditable privileged actions.
+4. **Secure by design:** least privilege, no secrets in logs or workflow history, allowlisted activities only, and auditable privileged actions.
 5. **Explicit boundaries:** modules expose public interfaces; internal repositories and implementation details remain private to their owning module.
-6. **Document decisions:** important trade-offs are recorded as Architecture Decision Records (ADRs).
+6. **Document decisions:** important trade-offs are recorded as [Architecture Decision Records](docs/adr/README.md).
 
 ## Repository status and getting started
 
 This repository is currently in its planning stage. The application scaffold and runnable development environment have not been published yet, so there are no setup commands to run at this point. Installation and contribution instructions will be added once the first executable milestone is ready.
+
+The accepted architecture decisions are in [`docs/adr/`](docs/adr/README.md). Some older design documents have not yet been updated to match them; the ADR index lists the known differences, and the ADRs take precedence.
 
 ## Contributing and feedback
 
