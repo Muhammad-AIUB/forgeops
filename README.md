@@ -56,7 +56,7 @@ The first release is deliberately small. It is defined by the accepted [Architec
 **In the MVP**
 
 - A modular monolith API with five business modules: **Identity, Workflow, Execution, Approvals, Audit**.
-- A separate **Worker Runtime** process that runs only allowlisted activities.
+- A separate **Worker Runtime** process that runs only allowlisted, credential-free activities.
 - Versioned, immutable workflow definitions. The server assigns version numbers, and each execution is pinned to one published version.
 - Sequential steps, run in the order they appear in the definition.
 - Durable execution through a generic Temporal workflow interpreter, with retries, timeouts, and failure recovery.
@@ -70,6 +70,8 @@ The first release is deliberately small. It is defined by the accepted [Architec
 
 - Secret storage and resolution, and any activity that needs credentials.
 - Additional modules such as Organizations, Projects, Deployments, Integrations, and AI Gateway.
+- Git webhook triggers, because webhook signature verification needs a secure signing-secret mechanism (see [Secrets in the MVP](#secrets-in-the-mvp)).
+- Isolated execution of arbitrary build or test workloads, which requires a separate security design.
 - Step dependency graphs (DAGs).
 - Prometheus, Grafana, Loki, and OpenTelemetry.
 - The public read-only demo and AI assistance.
@@ -79,7 +81,7 @@ The first release is deliberately small. It is defined by the accepted [Architec
 ForgeOps is planned around a **Modular Monolith Control Plane with a separate Worker Runtime**.
 
 - The **Control Plane** is one API process (NestJS) containing the five MVP business modules. Each module owns its own tables and exposes a public interface. Modules never query another module's tables, and there are no foreign keys between tables owned by different modules.
-- The **Worker Runtime** is a **separate process, not a business module**. It executes allowlisted activities from the Activity Registry and owns no business data. It never accesses the ForgeOps database or module repositories. Worker results return through a Control Plane Task Queue, where an API-side activity records them through the Execution module's public interface.
+- The **Worker Runtime** is a **separate process, not a business module**. In the MVP it executes only allowlisted, credential-free activities from the Activity Registry and owns no business data. It never accesses the ForgeOps database or module repositories. Worker results return through a Control Plane Task Queue, where an API-side activity records them through the Execution module's public interface.
 - **Temporal** provides durable workflow orchestration. A generic workflow interpreter runs each execution from an immutable, secret-free snapshot of the published workflow definition. Only the Execution module talks to Temporal.
 - **PostgreSQL** stores application data. ForgeOps and Temporal share one PostgreSQL container but use separate logical databases and separate database users, so ForgeOps migrations cannot touch Temporal's data.
 - **Caddy** is the single public entry point. It serves the frontend's static files, proxies the API, and handles HTTPS automatically. The Temporal UI is not exposed through Caddy.
@@ -113,7 +115,7 @@ The Worker Runtime is the one part that runs as its own process from the start, 
 | Approvals | Recording approval decisions for sensitive steps and passing them to Execution |
 | Audit | Append-oriented records of privileged actions and execution events |
 
-**Worker Runtime (separate process, not a business module):** runs allowlisted activities on behalf of the Temporal interpreter. It has no database access and returns results through the Control Plane Task Queue.
+**Worker Runtime (separate process, not a business module):** runs only allowlisted, credential-free activities on behalf of the Temporal interpreter. It has no database access and returns results through the Control Plane Task Queue.
 
 Modules communicate through explicit public interfaces. A module never reaches into another module's repositories or tables. A shared PostgreSQL instance does **not** mean shared ownership of every table. Any module beyond these five requires a new ADR.
 
@@ -121,7 +123,7 @@ Modules communicate through explicit public interfaces. A module never reaches i
 
 The MVP is **multi-user**, with two roles:
 
-- **Owner** — creates and edits workflows, starts and cancels executions, approves sensitive executions, and reads audit records.
+- **Owner** — creates and edits workflows, starts and cancels executions, reads execution status, approves sensitive executions, and reads audit records.
 - **Operator** — reads workflows, starts executions, and reads execution status.
 
 Approval rules in the MVP:
@@ -136,6 +138,8 @@ Approvals records the decision and calls the Execution module, which signals Tem
 ## Secrets in the MVP
 
 Secret storage and resolution are **not** part of the MVP. The first allowlisted activities are chosen so that they need no credentials, and raw secrets are never placed in workflow inputs, Temporal history, or logs. Credentialed activities and secret management (storage, injection, rotation) are future work and require their own design and ADR first.
+
+This is also why Git webhook triggers are future scope: verifying a webhook signature requires a secure signing-secret mechanism, and secret storage and resolution are deferred under [ADR-011](docs/adr/011-defer-secret-storage.md).
 
 ## AI integration philosophy
 
@@ -184,11 +188,11 @@ Additional infrastructure (for example, Redis or a separate message broker) will
 | 1. Product foundation | Product specification, architecture documents, and architecture decision records | Documentation | In progress |
 | 2. Backend foundation | NestJS app, module boundaries, Drizzle migrations, health endpoint | MVP | Planned |
 | 3. Workflow core | Versioned workflow definitions, generic interpreter, durable runs, retries, and execution history | MVP | Planned |
-| 4. First integration | Git webhook trigger and a Docker-based sandbox worker | Not yet decided (MVP activities must not need credentials) | Planned |
+| 4. First integration | Git webhook trigger and a Docker-based sandbox worker | Future (needs signing-secret handling and an isolation security design) | Planned |
 | 5. Safe operations | Multi-user roles, approval gates, self-approval prevention, and audit events | MVP | Planned |
 | 6. Public demo | Isolated, read-only demo with seeded workflows and sample execution history | Future | Planned |
 | 7. AI assistance | Provider adapters, incident summaries, and runbook retrieval | Future | Planned |
-| 8. Production hardening | Secret management, full observability stack, load and recovery tests, and deployment guides | Future | Planned |
+| 8. Production hardening | Secure secret management, isolated execution for build and test workloads, full observability stack, load and recovery tests, and deployment guides | Future | Planned |
 
 ## Engineering principles
 
