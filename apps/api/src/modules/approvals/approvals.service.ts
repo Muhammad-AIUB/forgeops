@@ -190,6 +190,32 @@ export class ApprovalsService implements OnModuleInit {
     });
   }
 
+  /**
+   * The committed decision for an approval request, read from the Approvals module's own records.
+   * The Control Plane Worker uses it to verify a Temporal approval signal before a gated step runs, so a
+   * signal alone (forged, or delivered before the decision committed) can never release a step.
+   */
+  async getRecordedDecision(approvalId: string): Promise<{
+    executionId: string;
+    stepId: string;
+    status: ApprovalStatus;
+    requestedBy: string;
+    decidedBy: string | null;
+  } | null> {
+    const [row] = await this.db
+      .select({
+        executionId: approvalRequests.executionId,
+        stepId: approvalRequests.stepId,
+        status: approvalRequests.status,
+        requestedBy: approvalRequests.requestedBy,
+        decidedBy: approvalRequests.decidedBy,
+      })
+      .from(approvalRequests)
+      .where(eq(approvalRequests.id, approvalId))
+      .limit(1);
+    return row ?? null;
+  }
+
   /** Number of approvals still awaiting a decision (Dashboard). */
   async countPending(): Promise<number> {
     const [row] = await this.db

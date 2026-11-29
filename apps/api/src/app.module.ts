@@ -9,6 +9,7 @@ import { HttpExceptionFilter } from './common/errors/http-exception.filter';
 import { loggerParams } from './common/logging/logger';
 import { AuditModule } from './modules/audit/audit.module';
 import { IdentityModule } from './modules/identity/identity.module';
+import { clientIp, loginEmail } from './modules/identity/login-throttler.guard';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { SystemModule } from './system/system.module';
 import { ProjectsModule } from './modules/projects/projects.module';
@@ -28,7 +29,11 @@ export class AppModule {
       imports: [
         ConfigModule.forRoot(config),
         LoggerModule.forRoot(loggerParams(config)),
-        ThrottlerModule.forRoot([{ name: 'login', ttl: 60_000, limit: config.LOGIN_RATE_LIMIT_PER_MINUTE }]),
+        ThrottlerModule.forRoot([
+          { name: 'login', ttl: 60_000, limit: config.LOGIN_RATE_LIMIT_PER_MINUTE },
+          { name: 'login-ip', ttl: 60_000, limit: config.LOGIN_RATE_LIMIT_PER_MINUTE * 4, getTracker: (req) => clientIp(req) },
+          { name: 'login-account', ttl: 15 * 60_000, limit: config.LOGIN_RATE_LIMIT_PER_MINUTE * 2, getTracker: (req) => loginEmail(req) },
+        ]),
         DatabaseModule,
         AuditModule,
         NotificationsModule,

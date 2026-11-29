@@ -23,6 +23,7 @@ import type {
   RequestApprovalInput,
   StepDispatchPlan,
   StepRef,
+  VerifiedApprovalDecision,
 } from './activity-types';
 
 /** Margin added to the Registry timeout for the dispatch start-to-close timeout (ADR-021 §4.8). */
@@ -304,6 +305,34 @@ export class ControlPlaneActivities {
     return ApplicationFailure.nonRetryable(message, DISPATCH_FAILURE.PERMANENT);
   }
 
+  /**
+   * Verifies a received approval signal against the Approvals module's committed record (defence against
+   * forged signals and against a signal delivered before the decision committed). PENDING is retried
+   * (the decision may still be committing); anything inconsistent is UNVERIFIED and audited as a security event.
+   */
+  async verifyApprovalDecision(input: { executionId: string; stepId: string; approvalId: string }): Promise<VerifiedApprovalDecision> {
+    const record = await this.guard('verifyApprovalDecision', () => this.approvals.getRecordedDecision(input.approvalId), input.executionId);
+    if (record?.status === 'PENDING') {
+      throw ApplicationFailure.retryable('Approval decision not committed yet', DISPATCH_FAILURE.INFRASTRUCTURE);
+    }
+    const consistent =
+      record !== null &&
+      record.executionId === input.executionId &&
+      record.stepId === input.stepId &&
+      (record.status === 'REJECTED' || (record.status === 'APPROVED' && record.decidedBy !== null && record.decidedBy !== record.requestedBy));
+    if (consistent) return record.status as 'APPROVED' | 'REJECTED';
+    await this.audit.record({
+      actor: null,
+      action: 'approval.signal_unverified',
+      targetType: 'approval',
+      targetId: input.approvalId,
+      outcome: 'denied',
+      severity: 'security',
+      metadata: { executionId: input.executionId, stepId: input.stepId, recordedStatus: record?.status ?? null },
+    });
+    return 'UNVERIFIED';
+  }
+
   /** Triggering user of the execution (ADR-009: may never approve), from the Execution public interface. */
   private async resolveRequester(executionId: string, stepId: string): Promise<string> {
     const context = await this.executions.getApprovalStepContext(executionId, stepId);
@@ -367,6 +396,7 @@ export function createActivityHandlers(a: ControlPlaneActivities): InterpreterAc
     markRunning: (id) => a.markRunning(id),
     markStepRunning: (id, stepId, attempt) => a.markStepRunning(id, stepId, attempt),
     requestApproval: (input) => a.requestApproval(input),
+    verifyApprovalDecision: (input) => a.verifyApprovalDecision(input),
     resumeAfterApproval: (id, stepId) => a.resumeAfterApproval(id, stepId),
     expireApproval: (approvalId) => a.expireApproval(approvalId),
     completeExecution: (id) => a.completeExecution(id),

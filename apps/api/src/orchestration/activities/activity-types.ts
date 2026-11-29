@@ -58,6 +58,8 @@ export interface ControlActivities {
   markRunning(executionId: string): Promise<void>;
   markStepRunning(executionId: string, stepId: string, attempt: number): Promise<void>;
   requestApproval(input: RequestApprovalInput): Promise<{ approvalId: string }>;
+  /** Reads the committed decision from Approvals; a signal alone never releases a gated step. */
+  verifyApprovalDecision(input: { executionId: string; stepId: string; approvalId: string }): Promise<VerifiedApprovalDecision>;
   resumeAfterApproval(executionId: string, stepId: string): Promise<void>;
   expireApproval(approvalId: string): Promise<void>;
   completeExecution(executionId: string): Promise<void>;
@@ -66,6 +68,8 @@ export interface ControlActivities {
   markCancelled(executionId: string): Promise<void>;
   cancelPendingApprovals(executionId: string): Promise<void>;
 }
+
+export type VerifiedApprovalDecision = 'APPROVED' | 'REJECTED' | 'UNVERIFIED';
 
 export interface DispatchActivities {
   dispatchStep(input: DispatchStepInput): Promise<DispatchStepResult>;

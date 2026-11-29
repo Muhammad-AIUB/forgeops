@@ -29,6 +29,15 @@ const configSchema = z.object({
   APPROVAL_TIMEOUT_SECONDS: z.coerce.number().int().min(60).default(24 * 60 * 60),
   APP_VERSION: z.string().default('0.1.0'),
   GIT_COMMIT: z.string().optional(),
+  /**
+   * Express `trust proxy`. Default false: the client IP is the socket address, so a spoofed
+   * X-Forwarded-For cannot defeat the login rate limit (security review M1). Set it (e.g. "loopback")
+   * only when a reverse proxy that overwrites X-Forwarded-For sits in front of the API.
+   */
+  TRUST_PROXY: z.string().default('false'),
+}).refine((c) => c.NODE_ENV !== 'production' || c.COOKIE_SECURE, {
+  message: 'COOKIE_SECURE must be true in production',
+  path: ['COOKIE_SECURE'],
 });
 
 export type AppConfig = z.infer<typeof configSchema>;

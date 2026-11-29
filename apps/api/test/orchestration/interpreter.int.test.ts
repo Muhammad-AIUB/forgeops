@@ -89,6 +89,7 @@ function harness(
   options: { dispatch?: (input: DispatchStepInput) => Promise<void>; maximumAttempts?: number; markRunning?: () => Promise<void> } = {},
 ): Harness {
   const calls: string[] = [];
+  committed.clear();
   const dispatchTries = new Map<string, number>();
   const waiters = new Map<string, (approvalId: string) => void>();
   const requested = new Map<string, string>();
@@ -110,6 +111,7 @@ function harness(
       waiters.get(input.step.id)?.(approvalId);
       return Promise.resolve({ approvalId });
     },
+    verifyApprovalDecision: (input) => Promise.resolve(committed.get(input.approvalId) ?? 'UNVERIFIED'),
     resumeAfterApproval: (_id, stepId) => ok('resumeAfterApproval')(_id, stepId),
     expireApproval: (approvalId) => {
       calls.push(`expireApproval:${approvalId}`);
@@ -163,7 +165,11 @@ function start(taskQueue: string, snap: ExecutionSnapshot) {
   });
 }
 
-function decision(stepId: string, approvalId: string, value: 'APPROVED' | 'REJECTED'): ApprovalDecisionSignal {
+/** Decisions committed by the (simulated) Approvals module; verifyApprovalDecision reads these, not the signal. */
+const committed = new Map<string, 'APPROVED' | 'REJECTED'>();
+
+function decision(stepId: string, approvalId: string, value: 'APPROVED' | 'REJECTED', commit = true): ApprovalDecisionSignal {
+  if (commit) committed.set(approvalId, value);
   return { approvalId, stepId, decision: value, decidedBy: randomUUID(), reason: null };
 }
 
@@ -201,7 +207,7 @@ describe('executionInterpreter', () => {
       const approvalId = await h.approvalRequested('deploy');
       expect(h.calls).not.toContain('dispatchStep:deploy');
       // A decision for a different approval id is ignored.
-      await handle.signal(APPROVAL_DECISION_SIGNAL, decision('deploy', 'stale-approval', 'REJECTED'));
+      await handle.signal(APPROVAL_DECISION_SIGNAL, decision('deploy', 'stale-approval', 'REJECTED', false));
       await handle.signal(APPROVAL_DECISION_SIGNAL, decision('deploy', approvalId, 'APPROVED'));
       return handle.result();
     });
@@ -231,6 +237,20 @@ describe('executionInterpreter', () => {
     expect(h.calls).toContain('failExecution:APPROVAL_REJECTED:deploy');
     expect(h.calls.filter((c) => c.startsWith('dispatchStep'))).toEqual([]);
     expect(h.calls).not.toContain('completeExecution');
+  });
+
+  it('refuses a forged approval signal that has no committed decision (security review M3)', async () => {
+    const h = harness();
+    const result = await withWorker(h, async (tq) => {
+      const handle = await start(tq, snapshot([{ id: 'deploy', approval: true }, { id: 'after' }]));
+      const approvalId = await h.approvalRequested('deploy');
+      await handle.signal(APPROVAL_DECISION_SIGNAL, decision('deploy', approvalId, 'APPROVED', false));
+      return handle.result();
+    });
+    expect(result).toEqual({ status: 'FAILED', stepId: 'deploy' });
+    expect(h.calls).toContain('failExecution:PERMANENT:deploy');
+    expect(h.calls.filter((c) => c.startsWith('dispatchStep'))).toEqual([]);
+    expect(h.calls).not.toContain('resumeAfterApproval:deploy');
   });
 
   it('times out an unanswered approval: expires it and marks TIMED_OUT', async () => {

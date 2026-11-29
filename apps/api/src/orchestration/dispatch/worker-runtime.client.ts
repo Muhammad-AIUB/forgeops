@@ -52,7 +52,7 @@ export class WorkerRuntimeClient {
         await response.body?.cancel();
         throw new WorkerRuntimeTransportError('too_large');
       }
-      text = await response.text();
+      text = await readCapped(response, MAX_RESPONSE_BYTES);
     } catch (err) {
       if (err instanceof WorkerRuntimeTransportError) throw err;
       throw new WorkerRuntimeTransportError(timeout.aborted ? 'timeout' : 'unreachable');
@@ -67,4 +67,26 @@ export class WorkerRuntimeClient {
     }
     return { status: response.status, body };
   }
+}
+
+/**
+ * Reads the response body with a running byte cap (security review L5): a chunked response without
+ * Content-Length cannot make the Control Plane Worker buffer an unbounded body.
+ */
+async function readCapped(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new WorkerRuntimeTransportError('too_large');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
