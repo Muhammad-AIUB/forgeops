@@ -328,7 +328,7 @@ A criterion is **Pass** only if it was observed and recorded. Anything not obser
 | Resource | Cost | Limits / conditions |
 |---|---|---|
 | Temporal CLI dev server, TypeScript SDK test environment | No service fee; runs locally [Estimate: licence and cost are not stated on the pages checked] | Development only, not production [Verified] |
-| Local PostgreSQL via Testcontainers (ADR-018) | No service fee | Runs on Rancher Desktop with the dockerd (moby) engine (Q5 resolved, runtime verified locally; S0 pending, §7.1). |
+| Local PostgreSQL via Testcontainers (ADR-018) | No service fee | Runs on Rancher Desktop with the dockerd (moby) engine (Q5 resolved, runtime verified locally; S0 passed locally, §7.1). |
 | Rancher Desktop | No price, subscription or paid tier on the official pages. Apache-2.0 open source [Verified]. An explicit "free of charge" statement was not found [Not verified]. | Local only. Docker Desktop is **not** required. |
 | Vercel Hobby | $0. Pauses instead of billing [Verified] | Personal / non-commercial use only [Verified] (Q1). 300 s max duration, 1M invocations, 4 Active CPU-hours per month, 1-hour log retention [Verified]. Decline any trial. |
 | Neon Free | $0. No card [Verified] | 100 CU-hours per project per month, 1 GB per project, 6-hour history, auto-suspend after 5 min. Suspends instead of billing [Verified]. |
@@ -345,17 +345,18 @@ A criterion is **Pass** only if it was observed and recorded. Anything not obser
 | Item | Status |
 |---|---|
 | Runtime installed and verified | **Done** — installed and verified on the owner's Windows machine (see "Verified environment" below). |
-| Testcontainers compatibility | **Not yet verified.** No Testcontainers code has been run against this runtime. |
-| PostgreSQL container smoke test (S0) | **Pending.** |
+| Testcontainers compatibility | **Locally Verified** with `testcontainers@11.14.0` and `@testcontainers/postgresql@11.14.0` on Node.js 20.20.0 (S0, below). |
+| PostgreSQL container smoke test (S0) | **Completed — Locally Verified.** Two consecutive runs passed, with cleanup confirmed (see "S0" below). |
 
-**Scope of this verification:** it proves only that a local Docker-compatible runtime works on the owner's machine. It says nothing about production hosting feasibility, which stays unresolved (Q2, §2). The $0 budget constraint (§0) is unchanged: Rancher Desktop is used locally at no cost, and Docker Desktop is not used.
+**Scope of this verification:** it proves only that a local Docker-compatible runtime, Testcontainers and a PostgreSQL container work together on the owner's machine. It says nothing about production hosting feasibility, which stays unresolved (Q2, §2). The $0 budget constraint (§0) is unchanged: Rancher Desktop is used locally at no cost, and Docker Desktop is not used.
 
 #### Verified environment (owner's Windows machine, reported by the owner 2026-11-30)
 
 | Component | Value |
 |---|---|
-| OS | Windows 11, build 26100 |
+| OS | Windows 11, build 26100.9711 |
 | WSL 2 | 2.5.9.0 |
+| WSL kernel | 6.6.87.2-1 |
 | Rancher Desktop | 1.25.0 |
 | Container engine | Moby (dockerd) |
 | Docker CLI | 28.3.3 |
@@ -393,7 +394,7 @@ rdctl set --kubernetes.enabled=false
 | Network | A persistent internet connection is required. It is also needed to pull container images. | [Verified] |
 | Conflicts | Docker Desktop may be installed alongside, but must **not** run at the same time. A leftover Docker Desktop CLI context can interfere. | [Verified] for running together; the context issue is reported in a community issue only [Not verified] |
 
-The owner's machine runs Windows 11 (build 26100) with WSL 2 (2.5.9.0), and Rancher Desktop 1.25.0 installed and ran on it (see "Verified environment" above). Whether the machine meets Rancher Desktop's "latest updates" wording was not checked separately.
+The owner's machine runs Windows 11 (build 26100.9711) with WSL 2 (2.5.9.0), and Rancher Desktop 1.25.0 installed and ran on it (see "Verified environment" above). Whether the machine meets Rancher Desktop's "latest updates" wording was not checked separately.
 
 #### Native PowerShell Docker API configuration
 With the moby engine on native Windows, Rancher Desktop's Testcontainers guide sets one variable [Verified]:
@@ -405,7 +406,7 @@ $env:DOCKER_HOST = "npipe:////./pipe/docker_engine"
 - **Verified on the owner's machine:** with this variable set in PowerShell, the Docker CLI connected to the Rancher Desktop dockerd engine, and `docker info` and `docker ps` succeeded.
 - **Scope:** this sets the variable for the current PowerShell session only. Making it persistent is the owner's choice. Do not store it in the repository.
 - **Other variables:** per the same guide, no other variables are needed on native Windows, and container ports are reachable on `localhost` [Verified]. Leave `TESTCONTAINERS_HOST_OVERRIDE` and `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE` unset unless the smoke test shows a need.
-- **Testcontainers for Node:** its source has a Windows named-pipe strategy that defaults to `npipe:////./pipe/docker_engine` [Verified in source code, not in documentation]. That this works with Rancher Desktop is an inference [Not verified]. How Node parses a custom `npipe://` value in `DOCKER_HOST` is [Not verified].
+- **Testcontainers for Node:** its source has a Windows named-pipe strategy that defaults to `npipe:////./pipe/docker_engine` [Verified in source code, not in documentation]. With `DOCKER_HOST` set to this value in PowerShell, `testcontainers@11.14.0` reached Rancher Desktop's dockerd and S0 passed [Locally Verified, S0]. Behaviour with other Testcontainers versions is [Not verified].
 - **Version note:** the Rancher Desktop guide recommends Testcontainers 2.0 or later to avoid a "client version 1.32 is too old" error. It does not say which language library this applies to [Not verified for Node].
 
 #### Verifying the runtime (owner runs manually)
@@ -424,13 +425,13 @@ If any command fails:
 3. Confirm `$env:DOCKER_HOST` is set in this PowerShell session.
 4. Confirm Docker Desktop is not running.
 
-#### S0 — Testcontainers compatibility smoke test (prerequisite, pending)
+#### S0 — Testcontainers compatibility smoke test (prerequisite, completed)
 
 S0 must **pass before** any experiment that uses Testcontainers PostgreSQL: E4, E5a, E6, E7a, E8-L and the parts of E2-L, E3-L and E5b that use the local database.
 
-**Classification:** Locally Verified. **Current status:** Not Yet Tested.
+**Classification:** Locally Verified. **Current status:** Completed — Locally Verified (two consecutive passing runs, reported by the owner 2026-11-30).
 
-Steps, written on the temporary spike branch, never merged into `main`:
+Planned steps (the plan first placed the test on the temporary spike branch; it was instead run in an isolated temporary directory outside the repository — see "Test location" and "Q4 and S0 are separate" below):
 1. From native PowerShell, with `DOCKER_HOST` set as above, a minimal Testcontainers test starts a PostgreSQL container.
 2. It connects on the mapped `localhost` port and runs `SELECT 1`.
 3. It stops the container. Testcontainers' cleanup container (Ryuk) removes leftovers.
@@ -443,6 +444,53 @@ Pass when:
 - the Testcontainers library version and the Rancher Desktop version are recorded.
 
 If it fails, record the error and treat all dependent experiments as **Blocked by S0**. A paid or alternative runtime is **not** used as a substitute without an owner decision.
+
+##### S0 result — Completed, Locally Verified
+
+**Test location.** S0 was intentionally run in an isolated temporary directory **outside** the ForgeOps repository, on the owner's machine (`%LOCALAPPDATA%\Temp\forgeops-s0-testcontainers`). Nothing was installed in the repository, and no test code was added to it.
+
+**Q4 and S0 are separate.** Q4 is unchanged: spike code lives on a temporary Git branch and is never merged into `main` (§10). S0 was not spike code. It was a prerequisite smoke test of the local runtime, so it ran outside the repository on purpose and does not change or override Q4. The experiments (E2–E9) still follow Q4.
+
+**Environment.** As listed in "Verified environment" above: Windows 11 build 26100.9711, WSL 2.5.9.0 (kernel 6.6.87.2-1), Rancher Desktop 1.25.0 with Moby (dockerd), Docker CLI 28.3.3, Docker Engine 29.9.2, Node.js v20.20.0, npm 10.8.2, Kubernetes disabled. Docker API reached from PowerShell through `DOCKER_HOST=npipe:////./pipe/docker_engine`.
+
+**Pinned test dependencies.**
+
+| Package | Version |
+|---|---|
+| `@testcontainers/postgresql` | 11.14.0 |
+| `testcontainers` | 11.14.0 |
+| `undici` | 7.30.2 |
+| `pg` | 8.23.1 |
+
+**PostgreSQL image:** `postgres:16-alpine`.
+
+**What the test does.**
+1. Starts a PostgreSQL container with Testcontainers.
+2. Connects with the `pg` client.
+3. Runs `SELECT 1 AS result`.
+4. Checks that the result is `1`.
+5. Closes the database client.
+6. Stops the PostgreSQL container.
+
+**Results — two consecutive runs, both passed.** In each run:
+- the PostgreSQL container started;
+- the database connection succeeded;
+- `SELECT 1` returned `1`;
+- the test printed `S0 PostgreSQL smoke test: PASS`;
+- the PostgreSQL container was cleaned up.
+
+**Cleanup check.** The test's own cleanup stopped the PostgreSQL container. The Ryuk helper container was still visible right after the test and disappeared after approximately 15 seconds. The final Docker inspection showed no remaining Testcontainers containers and no remaining containers based on `postgres:16-alpine`. Re-checks of leftover containers should allow for this short Ryuk delay.
+
+**Pass criteria (above):** all met. Only `DOCKER_HOST` was set; no other environment variables were reported as needed. Library and runtime versions are recorded above.
+
+**Finding — Testcontainers version and Node.js 20.** The first attempt used Testcontainers `12.2.2`, the latest release at the time. Its Node.js engine requirement was higher than Node.js 20, so it was incompatible with the owner's Node.js `20.20.0`. The pinned `11.14.0` release worked on Node.js `20.20.0` in this environment. Only these two versions were tried; compatibility of other versions is [Not verified]. Any later spike code on Node.js 20 should pin a version tested on Node.js 20, such as `11.14.0`, or the Node.js version must be revisited (owner decision).
+
+**Finding — npm audit warnings.** npm reported **9 moderate vulnerabilities** while installing the temporary test dependencies. They belong to the isolated temporary test setup, **not** to ForgeOps project dependencies (the repository has none installed for this test). `npm audit fix` was **not** run. If these packages are later added to spike code, the advisories should be reviewed then.
+
+**Scope of this result.** S0 verifies local Testcontainers + PostgreSQL compatibility with the current Rancher Desktop Moby environment on this machine. It does **not** prove:
+- production hosting feasibility (Q2 stays open);
+- the production deployment architecture (still under review; no ADR approved);
+- the Worker Runtime design — S0 does not exercise the Worker Runtime, and the ADR-021 protocol open points (§9) and the isolation experiments (E5) remain untested.
 
 #### Kubernetes disabled
 Kubernetes is **disabled** in Rancher Desktop on the owner's machine (`rdctl set --kubernetes.enabled=false`). It is unnecessary for the current MVP testing scope: the spike needs only the container engine for Testcontainers PostgreSQL, and Kubernetes is out of scope for the MVP. Disabling it also lowers resource use [Verified]. It can also be turned off in Preferences → Kubernetes → uncheck "Enable Kubernetes".
@@ -499,7 +547,7 @@ Rules:
 | Q2 | Production hosting under $0 and no VPS | **Open.** Production deployment feasibility is unresolved. Temporal stays the preferred engine for now. | Production planning, not the local spike |
 | Q3 | Worker Runtime isolation model | **Decided:** Worker Runtime outside Temporal (ADR-021) | — |
 | Q4 | Spike code location | **Decided:** temporary Git branch, never merged into `main` | — |
-| Q5 | Local container runtime for Testcontainers PostgreSQL, with a licence that fits $0 | **Resolved (P3-K):** Rancher Desktop with dockerd (moby) (§7.1). Runtime installed and verified on the owner's machine. Testcontainers compatibility **not yet verified**; PostgreSQL smoke test S0 **pending**. | Database-dependent experiments, until S0 passes |
+| Q5 | Local container runtime for Testcontainers PostgreSQL, with a licence that fits $0 | **Resolved (P3-K):** Rancher Desktop with dockerd (moby) (§7.1). Runtime installed and verified on the owner's machine. Testcontainers compatibility and PostgreSQL smoke test S0 **Locally Verified** (two passing runs, §7.1). | — (S0 passed) |
 | Q6 | Database driver pattern for E9 | **Open** | E9 |
 | Q7 | Test approval timeout for E6 | **Decided:** **2 minutes**, for the spike only | — |
 | Q8 | Worker code pinning | **Decided:** mandatory for future production deployment. Local validation (E7b/C19) is separate and may be Inconclusive. | — |
@@ -511,8 +559,8 @@ Rules:
 - **Before execution, the owner must:**
   1. ~~install and configure Rancher Desktop (dockerd/moby)~~ — done;
   2. ~~run the runtime verification commands~~ — done (`docker info`, `docker ps`, Docker API connection);
-  3. S0 must pass (§7.1) — **pending**. This also verifies Testcontainers compatibility.
-- **Ready after S0 passes:**
+  3. ~~S0 must pass (§7.1)~~ — done, Locally Verified (two consecutive passing runs).
+- **No longer blocked by S0** (S0 passed; these experiments have **not** been run, and each still needs its own other prerequisites, such as the Temporal CLI):
   - E2-L, E3-L, E4, E5a, E5b, E6, E7a, E7b and E8-L;
   - C13 and C27, through the ADR-021 prototype.
 - **Parts that do not need the local database** (for example Temporal-only checks in E2-L and E3-L) can start once the Temporal CLI is installed.
