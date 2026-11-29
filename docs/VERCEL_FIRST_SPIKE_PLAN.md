@@ -135,7 +135,12 @@ The two roles are **never merged** without an explicit security analysis.
 This amends ADR-001, ADR-002 and ADR-004. The dispatch protocol details in ADR-021 §4 are a **recommended design, not yet approved**. The spike prototypes that recommended design locally. Its open points (ADR-021 §7) are recorded as spike findings, not decided by the spike.
 
 ### 3.4 Where spike code lives
-**Decided (Q4, P3-I):** a **temporary Git branch** in this repository. It must **never be merged into `main`**. Only a results report may come back to the main line, through a separate change.
+**Decided (Q4, revised by the owner 2026-11-30):** spike and smoke-test code lives in this repository on **`main`**. **No separate spike branches** are created.
+
+- This replaces the earlier P3-I decision (a temporary Git branch, never merged into `main`).
+- Spike code stays in clearly labelled, self-contained folders and is not wired into any application build. The first one is `smoke-tests/temporal/` (a local Temporal SDK smoke test).
+- Being on `main` does **not** make spike code an approved design. Every prototype choice is still recorded as a finding for owner approval (§9).
+- The folder layout for the experiments (E2–E9) is not decided yet.
 
 ---
 
@@ -449,7 +454,7 @@ If it fails, record the error and treat all dependent experiments as **Blocked b
 
 **Test location.** S0 was intentionally run in an isolated temporary directory **outside** the ForgeOps repository, on the owner's machine (`%LOCALAPPDATA%\Temp\forgeops-s0-testcontainers`). Nothing was installed in the repository, and no test code was added to it.
 
-**Q4 and S0 are separate.** Q4 is unchanged: spike code lives on a temporary Git branch and is never merged into `main` (§10). S0 was not spike code. It was a prerequisite smoke test of the local runtime, so it ran outside the repository on purpose and does not change or override Q4. The experiments (E2–E9) still follow Q4.
+**Q4 and S0 are separate.** S0 was not spike code. It was a prerequisite smoke test of the local runtime, so it ran outside the repository on purpose. It was run under the earlier Q4 decision (temporary branch). Q4 has since been revised: spike code now lives on `main`, with no separate branches (§3.4, §10). The experiments (E2–E9) follow the revised Q4.
 
 **Environment.** As listed in "Verified environment" above: Windows 11 build 26100.9711, WSL 2.5.9.0 (kernel 6.6.87.2-1), Rancher Desktop 1.25.0 with Moby (dockerd), Docker CLI 28.3.3, Docker Engine 29.9.2, Node.js v20.20.0, npm 10.8.2, Kubernetes disabled. Docker API reached from PowerShell through `DOCKER_HOST=npipe:////./pipe/docker_engine`.
 
@@ -509,7 +514,7 @@ Kubernetes is **disabled** in Rancher Desktop on the owner's machine (`rdctl set
 | Local machine | Install Temporal CLI (pending). Rancher Desktop with the dockerd (moby) engine is installed and verified (§7.1). No account or sign-in is needed for Rancher Desktop [Not verified]. | Test-only local values | Local, git-ignored env file; never committed |
 | Vercel (Hobby) — only if Q1 is confirmed | Use Hobby. **No billing; decline trials** | — | — |
 | Neon (Free) — only if Q1 is confirmed | One spike project; no card | Runtime role and migration role | Runtime role as a Vercel Secret env var; migration role used locally only |
-| GitHub | Temporary spike branch, never merged into `main` (Q4 decided) | Vercel Git integration | — |
+| GitHub | Spike code on `main`, no separate spike branches (Q4, revised 2026-11-30) | Vercel Git integration | — |
 
 Rules:
 - The **owner** creates all accounts and credentials. Claude does not create accounts or handle credential values.
@@ -528,14 +533,14 @@ Rules:
 | A sign-up asks for a card or starts a trial | Accidental billing | Stop immediately and decline. Mark the test Blocked — Paid Service Required. |
 | Exposing the local Temporal dev server to reach it from Vercel | Unauthenticated public endpoint | **Not allowed.** |
 | ADR-021 protocol open points (keys, expiry, schema location) | Prototype choices could be mistaken for decisions | Record every prototype choice as a finding for owner approval; do not treat it as decided. |
-| Spike code becomes de facto design | Undecided architecture slips in | Code stays outside the main line; only a results report comes back. |
+| Spike code becomes de facto design | Undecided architecture slips in. Higher risk now that spike code lives on `main` (Q4 revised). | Spike code stays in labelled, self-contained folders, outside any application build. Every prototype choice is recorded as a finding for owner approval. |
 | Credentials leak in logs | Exposure | Check logs; delete or rotate immediately. |
 | Rancher Desktop + Testcontainers does not work on this machine | Database-dependent experiments cannot run | S0 runs first. On failure, record the error, mark dependent experiments Blocked by S0, and ask the owner. No paid runtime is substituted. |
 
 **Cleanup:**
 1. Delete the Vercel spike project and the Neon spike project, if they were created.
 2. Delete the local env files and the Temporal DB file.
-3. Archive or delete the spike repository or branch.
+3. Remove or archive the spike folders on `main` through a normal change (no spike branch exists under the revised Q4).
 
 ---
 
@@ -546,7 +551,7 @@ Rules:
 | Q1 | Does this spike qualify as personal / non-commercial use under the Vercel Hobby terms? | **Decided with a condition:** Hobby tests are limited to personal, non-commercial experimentation, subject to the terms. If the project use does not qualify, E1, E8-F and E9 are marked **Blocked**. | E1, E8-F, E9 |
 | Q2 | Production hosting under $0 and no VPS | **Open.** Production deployment feasibility is unresolved. Temporal stays the preferred engine for now. | Production planning, not the local spike |
 | Q3 | Worker Runtime isolation model | **Decided:** Worker Runtime outside Temporal (ADR-021) | — |
-| Q4 | Spike code location | **Decided:** temporary Git branch, never merged into `main` | — |
+| Q4 | Spike code location | **Decided, revised by the owner 2026-11-30:** spike code lives on `main` in labelled, self-contained folders, with no separate spike branches. Replaces the P3-I decision (temporary branch, never merged into `main`). | — |
 | Q5 | Local container runtime for Testcontainers PostgreSQL, with a licence that fits $0 | **Resolved (P3-K):** Rancher Desktop with dockerd (moby) (§7.1). Runtime installed and verified on the owner's machine. Testcontainers compatibility and PostgreSQL smoke test S0 **Locally Verified** (two passing runs, §7.1). | — (S0 passed) |
 | Q6 | Database driver pattern for E9 | **Open** | E9 |
 | Q7 | Test approval timeout for E6 | **Decided:** **2 minutes**, for the spike only | — |
