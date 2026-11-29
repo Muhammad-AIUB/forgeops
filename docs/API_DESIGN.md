@@ -37,6 +37,34 @@ API base path:
 - GET /api/v1/executions/:id
 - POST /api/v1/executions/:id/cancel
 
+### Starting an execution (ADR-005)
+
+Request body:
+
+{
+  "workflowVersionId": "<published workflow version ID>"
+}
+
+Validation:
+- `workflowVersionId` is required.
+- The version must exist, belong to workflow `:id`
+  and be published.
+- Draft versions and invalid or mismatched version IDs
+  are rejected with the error structure in §8
+  (for example `INVALID_WORKFLOW_VERSION`).
+
+Pinning:
+- The execution is pinned to the given published version.
+- Publishing a newer version later does not change the
+  snapshot of an execution that has already started.
+
+Response (202 Accepted):
+
+{
+  "executionId": "<execution ID>",
+  "workflowVersionId": "<pinned workflow version ID>"
+}
+
 ## 6. Audit APIs
 
 - GET /api/v1/audit-events

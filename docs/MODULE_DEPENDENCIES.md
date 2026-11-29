@@ -15,12 +15,21 @@ internal implementation.
 - May communicate with Identity.
 - May communicate with Workflow.
 - May communicate with Execution.
+- May communicate with Approvals.
+- May communicate with Audit.
 - Uses public module interfaces.
 
 ### Execution Module
 - May use Workflow public contracts.
 - May use Temporal through an infrastructure adapter.
 - May use Audit public contracts.
+- Is the only business module that communicates with Temporal (ADR-007).
+
+### Approvals Module
+- Records approval decisions.
+- Calls Execution through its public interface (ADR-007).
+- May use Audit public contracts.
+- Must not communicate with Temporal directly. Execution signals Temporal.
 
 ### Workflow Module
 - Owns workflow definitions and versions.
@@ -36,8 +45,15 @@ internal implementation.
 
 ### Worker Runtime
 - Runs as a separate application process.
-- Communicates with Temporal.
+- Executes workflow activities through Temporal.
 - Must not access internal module repositories.
+- Must never access the ForgeOps database directly.
+
+### Worker Result Persistence (ADR-001)
+- Worker results return through the Control Plane Task Queue.
+- An API-side activity receives the result and calls
+  Execution's public interface.
+- Execution persists the result through its own module logic.
 
 ## 3. Forbidden Dependencies
 
@@ -62,8 +78,15 @@ Execution Module
     -> Workflow Public Interface
     -> Temporal Adapter
 
+Approvals Module
+    -> Execution Public Interface
+    -> Audit Public Contract
+
 Business Modules
     -> Audit Public Interface
+
+Control Plane Activity
+    -> Execution Public Interface
 
 Worker Runtime
     -> Temporal
