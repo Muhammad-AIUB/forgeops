@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "node10",
+    "lib": ["es2022"],
+    "types": ["node"],
+    "rootDir": ".",
+    "outDir": "dist-check",
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    "declaration": false,
+    "isolatedModules": false,
+    "strictPropertyInitialization": false
+  },
+  "include": ["src", "test", "vitest.config.mts", "drizzle.config.ts"]
+}
