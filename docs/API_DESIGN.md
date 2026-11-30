@@ -143,6 +143,44 @@ Response (202 Accepted):
   "workflowVersionId": "<pinned workflow version ID>"
 }
 
+### Approval decisions (ADR-007, ADR-009)
+
+- POST /api/v1/approvals/:id/approve — body `{ "comment"?: string }`
+- POST /api/v1/approvals/:id/reject — body `{ "reason": string }` (required)
+
+Owners only (`execution:approve`), never the execution's initiator, CSRF
+header required.
+
+One decision per approval. The approval record is the single source of
+truth (security review L4):
+- The decision, its audit event, the requester's notification and an
+  "undelivered signal" marker are written in one database transaction.
+  That transaction locks the approval row first and then the execution
+  row, and checks that the approval is still `PENDING`, not past
+  `expiresAt`, and that the execution is still waiting for it. If any
+  write fails, nothing is recorded.
+- Concurrent decisions, the approval timeout and an execution cancel all
+  queue on the approval row lock. Exactly one of them changes the
+  approval; the others see the final status.
+- Response 200 with the decided `ApprovalDto` once the transaction has
+  committed. The Temporal signal is sent after the commit. If Temporal
+  cannot be reached, the decision still stands (200) and the signal is
+  redelivered by the Control Plane Worker until it is delivered or no
+  longer needed. If the approval timer fires first, the interpreter reads
+  the committed decision and follows it, so a lost signal never loses a
+  decision.
+
+Errors:
+- 409 `APPROVAL_ALREADY_DECIDED` (`details.status` is the final status):
+  another decision, the timeout or a cancel won, or this is a duplicate or
+  retried request. Nothing changes. A client that retries after a timeout
+  and gets this error should read the approval to see the outcome.
+- 409 `APPROVAL_EXPIRED`: the approval is past `expiresAt`.
+- 409 `EXECUTION_NOT_WAITING_FOR_APPROVAL`: the execution moved on
+  (cancelled, failed). Nothing is recorded.
+- 403 `SELF_APPROVAL_FORBIDDEN` (audited as a security event), 403
+  `FORBIDDEN`, 404 `APPROVAL_NOT_FOUND`.
+
 ## 6. Audit APIs
 
 - GET /api/v1/audit-events

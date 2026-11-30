@@ -1,5 +1,5 @@
-import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
-import { and, count, desc, eq, gt, lte, or, sql, type SQL } from 'drizzle-orm';
+import { Inject, Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { and, asc, count, desc, eq, gt, inArray, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
 import {
   findActivity,
@@ -42,6 +42,33 @@ export type ApprovalDecision =
   | { decision: 'APPROVED'; comment?: string }
   | { decision: 'REJECTED'; reason: string };
 
+/** A committed human decision that still has to reach the interpreter. */
+interface DecisionSignal {
+  approvalId: string;
+  executionId: string;
+  stepId: string;
+  decision: 'APPROVED' | 'REJECTED';
+  decidedBy: string;
+  reason: string | null;
+}
+
+export type SignalDeliveryOutcome = 'delivered' | 'not_needed' | 'failed';
+
+export interface RedeliveryResult {
+  delivered: number;
+  notNeeded: number;
+  failed: number;
+}
+
+/** Defaults for the redelivery scan (Control Plane Worker loop). */
+export const REDELIVERY_DEFAULTS = {
+  /** Leave just-decided rows to the request that is still delivering them. */
+  minAgeMs: 10_000,
+  /** Wait at least this long after a failed attempt. */
+  retryAfterMs: 10_000,
+  batchSize: 50,
+} as const;
+
 function approvalNotFound(): AppError {
   return AppError.notFound('Approval', 'APPROVAL_NOT_FOUND');
 }
@@ -59,9 +86,17 @@ function effectiveStatus(row: ApprovalRequestRow, now = new Date()): ApprovalSta
  * Approvals module public interface (ADR-007). Records decisions and calls Execution's public interface;
  * it never signals Temporal itself. Rules: Owners only (`execution:approve`), approver ≠ initiator
  * (ADR-009), one decision per request (row lock), no decision after expiry.
+ *
+ * Decision atomicity (security review L4): the approval row is the single arbiter of the outcome. A human
+ * decision, the approval timeout and an execution cancel each change it only while it is PENDING, under its
+ * row lock, so exactly one of them wins. The decision, its audit event, its notification and the
+ * "signal still to deliver" marker commit in one transaction; the Temporal signal is sent after the commit
+ * and redelivered until Execution confirms it (or reports that it is no longer needed).
  */
 @Injectable()
 export class ApprovalsService implements OnModuleInit {
+  private readonly logger = new Logger(ApprovalsService.name);
+
   constructor(
     @Inject(DRIZZLE) private readonly db: Database,
     private readonly executions: ExecutionService,
@@ -145,18 +180,27 @@ export class ApprovalsService implements OnModuleInit {
     });
   }
 
-  /** Marks a still-pending request EXPIRED (approval timeout, ADR-007 F3). Idempotent. */
-  async expireApproval(approvalId: string): Promise<void> {
-    await this.db.transaction(async (tx) => {
+  /**
+   * Approval timeout (ADR-007 F3): marks a still-PENDING request EXPIRED. Idempotent. Returns the request's
+   * final status, which settles a race with a human decision (security review L4): if a decision committed
+   * first, the request stays APPROVED / REJECTED, that status is returned, and the interpreter follows the
+   * committed decision instead of timing the execution out.
+   */
+  async expireApproval(approvalId: string): Promise<{ status: ApprovalStatus }> {
+    return this.db.transaction(async (tx) => {
+      // Waits on the row lock of an in-flight decision; Postgres then re-checks `status = 'PENDING'`.
       const [row] = await tx
         .update(approvalRequests)
         .set({ status: 'EXPIRED', decidedAt: new Date(), reason: 'The approval timed out.' })
         .where(and(eq(approvalRequests.id, approvalId), eq(approvalRequests.status, 'PENDING')))
         .returning();
       if (!row) {
-        const [exists] = await tx.select({ id: approvalRequests.id }).from(approvalRequests).where(eq(approvalRequests.id, approvalId));
-        if (!exists) throw approvalNotFound();
-        return;
+        const [existing] = await tx
+          .select({ status: approvalRequests.status })
+          .from(approvalRequests)
+          .where(eq(approvalRequests.id, approvalId));
+        if (!existing) throw approvalNotFound();
+        return { status: existing.status };
       }
       await this.audit.record(
         {
@@ -170,6 +214,7 @@ export class ApprovalsService implements OnModuleInit {
         },
         tx,
       );
+      return { status: 'EXPIRED' as const };
     });
   }
 
@@ -263,14 +308,21 @@ export class ApprovalsService implements OnModuleInit {
   }
 
   /**
-   * Records one decision. The approval row is locked (SELECT … FOR UPDATE), so concurrent decisions produce
-   * exactly one winner. Execution validates its state and signals Temporal inside the same transaction:
-   * if that fails, the decision is rolled back and can be retried.
+   * Records one decision (security review L4). One transaction on one connection:
+   *   1. lock the approval row (SELECT … FOR UPDATE): concurrent decisions, the timeout and a cancel queue here;
+   *   2. check approver ≠ initiator, PENDING and not expired;
+   *   3. lock the execution row through Execution's interface and check that it waits for this approval;
+   *   4. write the decision (conditional on PENDING), its audit event, the requester's notification and the
+   *      undelivered-signal marker, then commit.
+   * Any failure before the commit rolls all of it back. After the commit the decision is final: the Temporal
+   * signal is attempted once here and, if it fails, redelivered later (`redeliverPendingDecisions`), so a
+   * signal failure never loses a committed decision or turns it into an error response.
    */
   async decide(approvalId: string, decision: ApprovalDecision, user: AuthUser, ctx: RequestContext): Promise<ApprovalDto> {
     if (!hasPermission(user.role, 'execution:approve')) throw AppError.forbidden();
+    let committed: DecisionSignal;
     try {
-      await this.db.transaction(async (tx) => {
+      committed = await this.db.transaction(async (tx) => {
         const [row] = await tx.select().from(approvalRequests).where(eq(approvalRequests.id, approvalId)).for('update');
         if (!row) throw approvalNotFound();
         if (row.requestedBy === user.id) {
@@ -281,13 +333,18 @@ export class ApprovalsService implements OnModuleInit {
         }
         if (isExpired(row)) throw AppError.conflict('APPROVAL_EXPIRED', 'This approval has expired.');
 
+        // Lock order is always approval row → execution row (nothing locks them the other way round).
+        await this.executions.assertAwaitingApproval(tx, { executionId: row.executionId, approvalId: row.id, stepId: row.stepId });
+
         const reason = decision.decision === 'REJECTED' ? decision.reason : null;
         const comment = decision.decision === 'APPROVED' ? (decision.comment ?? null) : null;
-        const now = new Date();
-        await tx
+        const [updated] = await tx
           .update(approvalRequests)
-          .set({ status: decision.decision, decidedBy: user.id, decidedAt: now, reason, comment })
-          .where(eq(approvalRequests.id, row.id));
+          .set({ status: decision.decision, decidedBy: user.id, decidedAt: new Date(), reason, comment, signalDeliveredAt: null })
+          .where(and(eq(approvalRequests.id, row.id), eq(approvalRequests.status, 'PENDING')))
+          .returning({ id: approvalRequests.id });
+        // Cannot happen while the row lock is held; kept so a decision can never overwrite a final status.
+        if (!updated) throw AppError.conflict('APPROVAL_ALREADY_DECIDED', 'This approval is no longer pending.');
 
         const approved = decision.decision === 'APPROVED';
         await this.audit.record(
@@ -315,14 +372,14 @@ export class ApprovalsService implements OnModuleInit {
           },
           tx,
         );
-        await this.executions.applyApprovalDecision({
-          executionId: row.executionId,
+        return {
           approvalId: row.id,
+          executionId: row.executionId,
           stepId: row.stepId,
           decision: decision.decision,
           decidedBy: user.id,
           reason,
-        });
+        };
       });
     } catch (err) {
       if (err instanceof AppError && err.code === 'SELF_APPROVAL_FORBIDDEN') {
@@ -339,10 +396,92 @@ export class ApprovalsService implements OnModuleInit {
       }
       throw err;
     }
+    await this.deliverDecisionSignal(committed);
     return this.get(approvalId, user);
   }
 
+  /**
+   * Redelivers committed decisions whose signal has not been confirmed (the post-commit attempt failed, or the
+   * process stopped before it). Run periodically by the Control Plane Worker. Safe to run concurrently and
+   * repeatedly: a duplicate signal is harmless (the interpreter keeps one decision per step and verifies it
+   * against the committed record).
+   */
+  async redeliverPendingDecisions(options: Partial<Record<keyof typeof REDELIVERY_DEFAULTS, number>> = {}): Promise<RedeliveryResult> {
+    const { minAgeMs, retryAfterMs, batchSize } = { ...REDELIVERY_DEFAULTS, ...options };
+    const now = Date.now();
+    const rows = await this.db
+      .select({
+        approvalId: approvalRequests.id,
+        executionId: approvalRequests.executionId,
+        stepId: approvalRequests.stepId,
+        status: approvalRequests.status,
+        decidedBy: approvalRequests.decidedBy,
+        reason: approvalRequests.reason,
+      })
+      .from(approvalRequests)
+      .where(
+        and(
+          inArray(approvalRequests.status, ['APPROVED', 'REJECTED']),
+          isNull(approvalRequests.signalDeliveredAt),
+          lte(approvalRequests.decidedAt, new Date(now - minAgeMs)),
+          or(isNull(approvalRequests.signalLastAttemptAt), lt(approvalRequests.signalLastAttemptAt, new Date(now - retryAfterMs))),
+        ),
+      )
+      .orderBy(asc(approvalRequests.decidedAt))
+      .limit(batchSize);
+
+    const result: RedeliveryResult = { delivered: 0, notNeeded: 0, failed: 0 };
+    for (const row of rows) {
+      if (!row.decidedBy) continue; // excluded by approval_requests_decided_by_check
+      const outcome = await this.deliverDecisionSignal({
+        approvalId: row.approvalId,
+        executionId: row.executionId,
+        stepId: row.stepId,
+        decision: row.status as 'APPROVED' | 'REJECTED',
+        decidedBy: row.decidedBy,
+        reason: row.reason,
+      });
+      if (outcome === 'delivered') result.delivered++;
+      else if (outcome === 'not_needed') result.notNeeded++;
+      else result.failed++;
+    }
+    return result;
+  }
+
   // ---------------------------------------------------------------- helpers
+
+  /**
+   * One delivery attempt for a committed decision. Never throws: the decision is already final, so a failure
+   * is counted on the row and left for redelivery.
+   */
+  private async deliverDecisionSignal(signal: DecisionSignal): Promise<SignalDeliveryOutcome> {
+    let outcome: SignalDeliveryOutcome;
+    try {
+      const result = await this.executions.deliverApprovalDecision(signal);
+      outcome = result === 'signalled' ? 'delivered' : 'not_needed';
+    } catch (err) {
+      outcome = 'failed';
+      this.logger.warn(
+        { approvalId: signal.approvalId, executionId: signal.executionId, code: err instanceof AppError ? err.code : 'UNKNOWN' },
+        'Approval decision is committed but its signal failed; it will be redelivered',
+      );
+    }
+    try {
+      const now = new Date();
+      await this.db
+        .update(approvalRequests)
+        .set({
+          signalAttempts: sql`${approvalRequests.signalAttempts} + 1`,
+          signalLastAttemptAt: now,
+          ...(outcome === 'failed' ? {} : { signalDeliveredAt: now }),
+        })
+        .where(and(eq(approvalRequests.id, signal.approvalId), isNull(approvalRequests.signalDeliveredAt)));
+    } catch (err) {
+      // The marker stays NULL, so redelivery sends the (harmless) signal again.
+      this.logger.warn({ approvalId: signal.approvalId, code: err instanceof AppError ? err.code : 'UNKNOWN' }, 'Could not record approval signal delivery');
+    }
+    return outcome;
+  }
 
   private async toDtos(rows: ApprovalRequestRow[], user: AuthUser): Promise<ApprovalDto[]> {
     const now = new Date();

@@ -1,5 +1,6 @@
+import { Client } from 'pg';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import { CSRF_HEADER, type ApprovalDto } from '@forgeops/contracts';
 import { ApprovalsService, type CreateApprovalRequestInput } from '../../src/modules/approvals/approvals.service';
 import { ExecutionControlService } from '../../src/modules/execution/execution-control.service';
@@ -30,6 +31,53 @@ describe('Approvals', () => {
   let approvalId: string;
 
   const post = (s: Session, path: string) => s.agent.post(`/api/v1${path}`).set(CSRF_HEADER, s.csrf);
+
+  /** Redelivery options that consider every undelivered decision immediately. */
+  const NOW = { minAgeMs: 0, retryAfterMs: 0 };
+
+  async function signalState(id: string): Promise<{ status: string; decidedBy: string | null; delivered: boolean; attempts: number }> {
+    const { rows } = await ctx.pool.query(
+      `select status, decided_by, signal_delivered_at is not null as delivered, signal_attempts from approval_requests where id = $1`,
+      [id],
+    );
+    return { status: rows[0].status, decidedBy: rows[0].decided_by, delivered: rows[0].delivered, attempts: rows[0].signal_attempts };
+  }
+
+  async function countRows(sqlText: string, params: unknown[] = []): Promise<number> {
+    const { rows } = await ctx.pool.query(sqlText, params);
+    return rows[0].n as number;
+  }
+
+  /**
+   * Real PostgreSQL contention: a separate connection holds a row lock (`lockSql`, FOR UPDATE) while the
+   * operations start, so they all queue on that lock; it is released once `waiters` backends are waiting.
+   */
+  async function contend(lockSql: string, lockParams: readonly unknown[], waiters: number, start: () => Array<Promise<unknown>>): Promise<unknown[]> {
+    const blocker = new Client({ connectionString: inject('databaseUrl') });
+    await blocker.connect();
+    try {
+      await blocker.query('begin');
+      await blocker.query(lockSql, [...lockParams]);
+      const running = start();
+      const settled = Promise.allSettled(running); // never leave a rejection unobserved while waiting
+      const deadline = Date.now() + 15_000;
+      for (;;) {
+        const { rows } = await blocker.query(
+          `select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+        );
+        if (rows[0].n >= waiters) break;
+        if (Date.now() > deadline) throw new Error(`expected ${waiters} lock waiters, saw ${rows[0].n}`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await blocker.query('commit');
+      await settled;
+      return await Promise.all(running);
+    } finally {
+      await blocker.end();
+    }
+  }
+
+  const lockApproval = (id: string) => [`select id from approval_requests where id = $1 for update`, [id]] as const;
 
   function requestInput(overrides: Partial<CreateApprovalRequestInput> = {}): CreateApprovalRequestInput {
     return {
@@ -278,20 +326,38 @@ describe('Approvals', () => {
       expect(notes[0].n).toBe(0);
     });
 
-    it('rolls the decision back and answers 503 when Temporal cannot be signalled; a retry then succeeds', async () => {
+    it('keeps a committed decision when Temporal cannot be signalled and redelivers the signal later (L4)', async () => {
       gateway.failSignal = temporalDown();
       const res = await post(approver, `/approvals/${approvalId}/approve`).send({});
-      expect(res.status).toBe(503);
-      expect(res.body.code).toBe('TEMPORAL_UNAVAILABLE');
-      const { rows } = await ctx.pool.query('select status from approval_requests where id = $1', [approvalId]);
-      expect(rows[0].status).toBe('PENDING');
-      expect((await auditActions(ctx.pool, approvalId)).filter((a) => a.action === 'approval.approved')).toHaveLength(0);
-
-      gateway.failSignal = null;
-      await post(approver, `/approvals/${approvalId}/approve`).send({}).expect(200);
-      expect(gateway.signals).toHaveLength(1);
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ status: 'APPROVED', decidedBy: ids.approver });
+      expect(gateway.signals).toHaveLength(0);
+      expect(await signalState(approvalId)).toMatchObject({ status: 'APPROVED', delivered: false, attempts: 1 });
+      expect((await auditActions(ctx.pool, approvalId)).filter((a) => a.action === 'approval.approved')).toHaveLength(1);
       // Execution state changes only when the interpreter resumes it.
       expect((await executionRow(ctx.pool, executionId)).status).toBe('WAITING_FOR_APPROVAL');
+
+      // Too recent for the default scan: the deciding request owns the first attempt.
+      expect(await approvals.redeliverPendingDecisions()).toEqual({ delivered: 0, notNeeded: 0, failed: 0 });
+      // Still down: counted, kept for later.
+      expect(await approvals.redeliverPendingDecisions(NOW)).toEqual({ delivered: 0, notNeeded: 0, failed: 1 });
+      expect(await signalState(approvalId)).toMatchObject({ delivered: false, attempts: 2 });
+
+      gateway.failSignal = null;
+      expect(await approvals.redeliverPendingDecisions(NOW)).toEqual({ delivered: 1, notNeeded: 0, failed: 0 });
+      expect(gateway.signals).toEqual([
+        { executionId, signal: { approvalId, stepId: 'deploy', decision: 'APPROVED', decidedBy: ids.approver, reason: null } },
+      ]);
+      expect(await signalState(approvalId)).toMatchObject({ status: 'APPROVED', delivered: true, attempts: 3 });
+      expect(await approvals.redeliverPendingDecisions(NOW)).toEqual({ delivered: 0, notNeeded: 0, failed: 0 });
+      expect(gateway.signals).toHaveLength(1);
+
+      // A client retry of the same request (e.g. after its own timeout) changes nothing.
+      const retry = await post(approver, `/approvals/${approvalId}/approve`).send({});
+      expect(retry.status).toBe(409);
+      expect(retry.body).toMatchObject({ code: 'APPROVAL_ALREADY_DECIDED', details: { status: 'APPROVED' } });
+      expect((await auditActions(ctx.pool, approvalId)).filter((a) => a.action === 'approval.approved')).toHaveLength(1);
+      expect(gateway.signals).toHaveLength(1);
     });
 
     it('an Operator-started execution can be approved by any Owner', async () => {
@@ -306,6 +372,165 @@ describe('Approvals', () => {
       ]);
       expect(rows.map((r) => r.recipient_id).sort()).toEqual([ids.initiator, ids.approver, ids.third].sort());
       await post(initiator, `/approvals/${opApproval}/approve`).send({}).expect(200);
+    });
+  });
+  describe('decision atomicity (security review L4, real PostgreSQL contention)', () => {
+    const approve = (s: Session) => post(s, `/approvals/${approvalId}/approve`).send({}).then((r) => r);
+    const reject = (s: Session, reason: string) => post(s, `/approvals/${approvalId}/reject`).send({ reason }).then((r) => r);
+    type Res = Awaited<ReturnType<typeof approve>>;
+
+    /** Decision, audit, notification and signal all describe the same single outcome. */
+    async function expectOneConsistentDecision(expected: { decision: 'APPROVED' | 'REJECTED'; decidedBy: string }): Promise<void> {
+      expect(await signalState(approvalId)).toMatchObject({ status: expected.decision, decidedBy: expected.decidedBy, delivered: true, attempts: 1 });
+      const decisions = (await auditActions(ctx.pool, approvalId)).filter((a) => a.action === 'approval.approved' || a.action === 'approval.rejected');
+      expect(decisions.map((a) => a.action)).toEqual([expected.decision === 'APPROVED' ? 'approval.approved' : 'approval.rejected']);
+      expect(await countRows(`select count(*)::int as n from notifications where kind in ('approval.approved', 'approval.rejected')`)).toBe(1);
+      expect(gateway.signals).toHaveLength(1);
+      expect(gateway.signals[0]!.signal).toMatchObject({ approvalId, decision: expected.decision, decidedBy: expected.decidedBy });
+      expect((await executionRow(ctx.pool, executionId)).status).toBe('WAITING_FOR_APPROVAL');
+    }
+
+    it('two concurrent approvals by different Owners: exactly one wins', async () => {
+      const [a, b] = (await contend(...lockApproval(approvalId), 2, () => [approve(approver), approve(third)])) as [Res, Res];
+      expect([a.status, b.status].sort()).toEqual([200, 409]);
+      const loser = a.status === 409 ? a : b;
+      expect(loser.body).toMatchObject({ code: 'APPROVAL_ALREADY_DECIDED', details: { status: 'APPROVED' } });
+      const winner = a.status === 200 ? ids.approver : ids.third;
+      await expectOneConsistentDecision({ decision: 'APPROVED', decidedBy: winner });
+    });
+
+    it('approve versus reject: one decision, with matching audit, notification and signal', async () => {
+      const [a, r] = (await contend(...lockApproval(approvalId), 2, () => [approve(approver), reject(third, 'race reject')])) as [Res, Res];
+      expect([a.status, r.status].sort()).toEqual([200, 409]);
+      const approvedWon = a.status === 200;
+      await expectOneConsistentDecision({
+        decision: approvedWon ? 'APPROVED' : 'REJECTED',
+        decidedBy: approvedWon ? ids.approver : ids.third,
+      });
+      expect((approvedWon ? r : a).body.code).toBe('APPROVAL_ALREADY_DECIDED');
+    });
+
+    it('duplicate requests from the same Owner: the first decides, the duplicate changes nothing', async () => {
+      const [first, second] = (await contend(...lockApproval(approvalId), 2, () => [approve(approver), approve(approver)])) as [Res, Res];
+      expect([first.status, second.status].sort()).toEqual([200, 409]);
+      const { rows: before } = await ctx.pool.query('select decided_at from approval_requests where id = $1', [approvalId]);
+      // A retry after the client gave up waiting is answered from the committed state, too.
+      const retry = await approve(approver);
+      expect(retry.status).toBe(409);
+      expect(retry.body).toMatchObject({ code: 'APPROVAL_ALREADY_DECIDED', details: { status: 'APPROVED' } });
+      const { rows: after } = await ctx.pool.query('select decided_at from approval_requests where id = $1', [approvalId]);
+      expect(after[0].decided_at).toEqual(before[0].decided_at);
+      await expectOneConsistentDecision({ decision: 'APPROVED', decidedBy: ids.approver });
+    });
+
+    it.each([
+      ['the audit event', 'audit_events', 'insert', `new.action = 'approval.approved'`],
+      ['the requester notification', 'notifications', 'insert', `new.kind = 'approval.approved'`],
+      ['the decision row itself', 'approval_requests', 'update', `new.status = 'APPROVED'`],
+    ])('a database failure writing %s rolls the whole decision back; a retry then succeeds', async (_label, table, event, condition) => {
+      await ctx.pool.query(`
+        create or replace function l4_test_fail() returns trigger language plpgsql as $$
+        begin
+          if ${condition} then raise exception 'injected failure (L4 test)'; end if;
+          return new;
+        end $$`);
+      await ctx.pool.query(`create trigger l4_test_fail before ${event} on ${table} for each row execute function l4_test_fail()`);
+      try {
+        const res = await approve(approver);
+        expect(res.status).toBe(500);
+        expect(res.body.code).toBe('INTERNAL_ERROR');
+        expect(JSON.stringify(res.body)).not.toMatch(/injected failure/);
+      } finally {
+        await ctx.pool.query(`drop trigger l4_test_fail on ${table}`);
+        await ctx.pool.query('drop function l4_test_fail()');
+      }
+      expect(await signalState(approvalId)).toMatchObject({ status: 'PENDING', decidedBy: null, delivered: false, attempts: 0 });
+      expect((await auditActions(ctx.pool, approvalId)).map((a) => a.action)).toEqual(['approval.requested']);
+      expect(await countRows(`select count(*)::int as n from notifications where kind = 'approval.approved'`)).toBe(0);
+      expect(gateway.signals).toHaveLength(0);
+      expect((await executionRow(ctx.pool, executionId)).status).toBe('WAITING_FOR_APPROVAL');
+
+      await approve(approver).then((r) => expect(r.status).toBe(200));
+      await expectOneConsistentDecision({ decision: 'APPROVED', decidedBy: ids.approver });
+    });
+
+    it('cancel racing a decision on the execution row: exactly one of them takes effect', async () => {
+      const cancel = () => post(third, `/executions/${executionId}/cancel`).send().then((r) => r);
+      const [a, c] = (await contend(`select id from executions where id = $1 for update`, [executionId], 2, () => [
+        approve(approver),
+        cancel(),
+      ])) as [Res, Res];
+      expect(c.status).toBe(202);
+      const actions = (await auditActions(ctx.pool, approvalId)).map((x) => x.action);
+      const execution = await executionRow(ctx.pool, executionId);
+      expect(execution.status).toBe('CANCELLING');
+      if (a.status === 200) {
+        // Decision committed first; the cancel then found nothing pending to cancel.
+        expect(await signalState(approvalId)).toMatchObject({ status: 'APPROVED', delivered: true });
+        expect(actions).toEqual(['approval.requested', 'approval.approved']);
+      } else {
+        expect(a.status).toBe(409);
+        expect(a.body.code).toBe('EXECUTION_NOT_WAITING_FOR_APPROVAL');
+        expect(await signalState(approvalId)).toMatchObject({ status: 'CANCELLED', decidedBy: null, delivered: false });
+        expect(actions).toEqual(['approval.requested', 'approval.cancelled']);
+        expect(gateway.signals).toHaveLength(0);
+      }
+    });
+
+    it('a committed decision is redelivered as "not needed" once the execution has moved on', async () => {
+      gateway.failSignal = temporalDown();
+      await approve(approver).then((r) => expect(r.status).toBe(200));
+      // The interpreter learned the decision from the record (approval timer) and resumed without the signal.
+      await control.resumeAfterApproval(executionId, 'deploy');
+      gateway.failSignal = null;
+      expect(await approvals.redeliverPendingDecisions(NOW)).toEqual({ delivered: 0, notNeeded: 1, failed: 0 });
+      expect(gateway.signals).toHaveLength(0);
+      expect(await signalState(approvalId)).toMatchObject({ status: 'APPROVED', delivered: true, attempts: 2 });
+      expect((await executionRow(ctx.pool, executionId)).status).toBe('RUNNING');
+    });
+
+    describe('approval timeout versus a human decision', () => {
+      it('timeout first: the approval is EXPIRED and a later decision is refused without side effects', async () => {
+        expect(await approvals.expireApproval(approvalId)).toEqual({ status: 'EXPIRED' });
+        const res = await approve(approver);
+        expect(res.status).toBe(409);
+        expect(res.body).toMatchObject({ code: 'APPROVAL_ALREADY_DECIDED', details: { status: 'EXPIRED' } });
+        expect((await auditActions(ctx.pool, approvalId)).map((a) => a.action)).toEqual(['approval.requested', 'approval.expired']);
+        expect(gateway.signals).toHaveLength(0);
+        await control.markTimedOut(executionId, { reason: 'Approval timed out', stepId: 'deploy' });
+        expect((await executionRow(ctx.pool, executionId)).failure_category).toBe('APPROVAL_TIMED_OUT');
+      });
+
+      it('decision first: the timeout reports the committed decision, records no expiry, and the execution resumes', async () => {
+        await approve(approver).then((r) => expect(r.status).toBe(200));
+        expect(await approvals.expireApproval(approvalId)).toEqual({ status: 'APPROVED' });
+        expect(await signalState(approvalId)).toMatchObject({ status: 'APPROVED', decidedBy: ids.approver });
+        expect((await auditActions(ctx.pool, approvalId)).map((a) => a.action)).toEqual(['approval.requested', 'approval.approved']);
+        // What the interpreter then does (interpreter.int.test.ts covers the workflow side).
+        await control.resumeAfterApproval(executionId, 'deploy');
+        expect((await executionRow(ctx.pool, executionId)).status).toBe('RUNNING');
+      });
+
+      it('true race on the approval row: the outcome, audit trail and signal agree whoever wins', async () => {
+        const [res, expiry] = (await contend(...lockApproval(approvalId), 2, () => [approve(approver), approvals.expireApproval(approvalId)])) as [
+          Res,
+          { status: string },
+        ];
+        const actions = (await auditActions(ctx.pool, approvalId)).map((a) => a.action);
+        const { status } = await signalState(approvalId);
+        if (res.status === 200) {
+          expect(expiry).toEqual({ status: 'APPROVED' });
+          expect(status).toBe('APPROVED');
+          expect(actions).toEqual(['approval.requested', 'approval.approved']);
+          expect(gateway.signals).toHaveLength(1);
+        } else {
+          expect(res.status).toBe(409);
+          expect(expiry).toEqual({ status: 'EXPIRED' });
+          expect(status).toBe('EXPIRED');
+          expect(actions).toEqual(['approval.requested', 'approval.expired']);
+          expect(gateway.signals).toHaveLength(0);
+        }
+      });
     });
   });
 });
