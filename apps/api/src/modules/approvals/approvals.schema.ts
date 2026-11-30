@@ -1,9 +1,15 @@
-import { boolean, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+import { boolean, check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 import { APPROVAL_STATUSES, RISK_LEVELS } from '@forgeops/contracts';
 
 /**
  * Approvals module table (ADR-007, ADR-009). One request per execution step; one decision only.
  * Execution, workflow and user references are stored identifiers plus snapshots, not foreign keys (ADR-003).
+ *
+ * Decision signal outbox (security review L4): a human decision commits first; the Temporal signal is sent
+ * after the commit. `signal_delivered_at` stays NULL until Execution has signalled the interpreter (or
+ * reported that the execution no longer waits for this approval), so a committed decision whose signal
+ * failed is found again and redelivered (`ApprovalsService.redeliverPendingDecisions`).
  */
 export const approvalRequests = pgTable(
   'approval_requests',
@@ -29,10 +35,25 @@ export const approvalRequests = pgTable(
     /** Rejection reason (required for REJECTED) or the system reason for EXPIRED/CANCELLED. */
     reason: text('reason'),
     comment: text('comment'),
+    /** When the decision signal reached Execution (signalled, or no longer needed). NULL = still to deliver. */
+    signalDeliveredAt: timestamp('signal_delivered_at', { withTimezone: true }),
+    /**
+     * Delivery attempts claimed so far (post-commit attempt plus redeliveries). Counted when an attempt is
+     * claimed, before Temporal is called (L4.1), so an attempt cut short by a crash still counts.
+     */
+    signalAttempts: integer('signal_attempts').notNull().default(0),
+    /** When the latest attempt was claimed; with `signalAttempts` it sets the redelivery backoff. */
+    signalLastAttemptAt: timestamp('signal_last_attempt_at', { withTimezone: true }),
   },
   (t) => [
     uniqueIndex('approval_requests_execution_step_uq').on(t.executionId, t.stepId),
     index('approval_requests_status_idx').on(t.status, t.requestedAt),
+    // Undelivered human decisions (the redelivery scan). Small: rows leave it once delivered.
+    index('approval_requests_signal_pending_idx')
+      .on(t.decidedAt)
+      .where(sql`${t.status} in ('APPROVED', 'REJECTED') and ${t.signalDeliveredAt} is null`),
+    // A human decision always names its decider.
+    check('approval_requests_decided_by_check', sql`${t.status} not in ('APPROVED', 'REJECTED') or ${t.decidedBy} is not null`),
   ],
 );
 

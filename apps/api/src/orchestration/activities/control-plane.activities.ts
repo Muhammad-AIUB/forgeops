@@ -17,6 +17,7 @@ import { InvalidResultError, JobInputTooLargeError, buildJobPayload, signJob, ve
 import { WorkerRuntimeClient, WorkerRuntimeTransportError } from '../dispatch/worker-runtime.client';
 import { DISPATCH_FAILURE, EXECUTION_CANCELLING, STATE_REJECTED } from '../failure-types';
 import type {
+  ApprovalExpiryResult,
   DispatchStepInput,
   DispatchStepResult,
   InterpreterActivities,
@@ -114,7 +115,8 @@ export class ControlPlaneActivities {
     return this.guard('resumeAfterApproval', () => this.execution.resumeAfterApproval(executionId, stepId), executionId);
   }
 
-  expireApproval(approvalId: string): Promise<void> {
+  /** Expires a PENDING approval; returns the final status (a decision that committed first wins, L4). */
+  expireApproval(approvalId: string): Promise<ApprovalExpiryResult> {
     return this.guard('expireApproval', () => this.approvals.expireApproval(approvalId));
   }
 

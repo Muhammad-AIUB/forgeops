@@ -16,12 +16,54 @@ Workflow: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
 | Job | Runs | Infrastructure |
 |---|---|---|
+| `lint` — Lint (ESLint) | `npm run lint` (every workspace, then the root scripts); independent of the test jobs | none |
 | `unit` — Typecheck and unit tests | contracts build, typecheck of every workspace, `typecheck:e2e`, Contracts, Worker Runtime, Web (Vitest) and API unit tests | none |
 | `api-integration` — API integration tests | `npm run test:integration -w @forgeops/api` | Testcontainers `postgres:16-alpine` via the runner's Docker; ephemeral Temporal dev server started by the tests from the pinned Temporal CLI (`TEMPORAL_CLI_PATH`) |
 | `full-stack` — smoke + browser E2E (after both jobs above pass) | `scripts/e2e-smoke.mjs`, then `npm run e2e -w @forgeops/web` (Playwright Chromium) | job-local PostgreSQL service container, in-memory Temporal dev server (loopback, `--headless`), API, Control Plane Worker, Worker Runtime and Vite dev server started inside the job |
 
-In the `unit` job every suite runs even if an earlier suite failed, so one run reports all failures; any
+The `lint` job runs in parallel with the test jobs, so a lint failure and a test failure are both
+reported in the same run; either fails the workflow. In the `unit` job every suite runs even if an earlier suite failed, so one run reports all failures; any
 failed step fails the job. Skipped steps are shown as skipped, never as passed.
+
+## Lint
+
+ESLint 10 with one flat config for the whole monorepo: [`eslint.config.mjs`](../eslint.config.mjs).
+
+Run locally:
+
+| Scope | Command |
+|---|---|
+| Everything (what CI runs) | `npm run lint` |
+| One workspace | `npm run lint -w @forgeops/api` (or `@forgeops/web`, `@forgeops/worker-runtime`, `@forgeops/contracts`) |
+| Root scripts and the config itself | `npm run lint:root` |
+
+Each workspace runs `eslint . --max-warnings 0` from its own directory; ESLint finds the root config.
+
+What is checked:
+
+- **Rules:** ESLint `recommended` + typescript-eslint `recommended` everywhere; `react-hooks/rules-of-hooks`
+  and `react-hooks/exhaustive-deps` (both errors) in `apps/web/src`. `no-unused-vars` allows `_`-prefixed
+  names (intentionally unused bindings). Unused `eslint-disable` comments are errors. No formatting
+  rules (the repository has no Prettier).
+- **Environments (globals):** Node for `apps/api`, `apps/worker-runtime`, root `scripts/`, the Playwright
+  suite (`apps/web/e2e`) and tool configs; browser for `apps/web/src`; browser + Node for web unit tests
+  (Vitest jsdom); neither for `packages/contracts/src`, which runs in both.
+- **Not type-aware.** `tsc` already typechecks every workspace in the `unit` job; type-aware rules would
+  need a parser project per tsconfig (including the API's decorator settings) and make lint several times
+  slower. Revisit if a specific type-aware rule (for example `no-floating-promises`) is wanted.
+- **Ignored:** `node_modules/`, `dist/`, `dist-check/`, `coverage/`, generated drizzle migrations and
+  snapshots, Playwright output and session state, and `smoke-tests/` (standalone, not a workspace).
+
+How it fails: any ESLint error or warning fails (`--max-warnings 0`); a workspace without a `lint` script
+fails the root command (`npm run lint --workspaces` without `--if-present`); a lint target with no
+lintable files makes ESLint exit with an error. If a workspace fails, npm still lints the remaining
+workspaces and reports every failure, but `lint:root` is then not run in that invocation.
+
+No rule is disabled globally. The only inline exceptions are eight pre-existing
+`eslint-disable-next-line react-hooks/exhaustive-deps` comments in `apps/web/src` (dialogs and
+`lib/hooks.ts`), each on an effect that deliberately runs only when a dialog opens or when a value-compared
+literal changes, each with a one-line reason above it. They are still needed: an unused disable comment
+is itself an error.
 
 ## Workflow security
 

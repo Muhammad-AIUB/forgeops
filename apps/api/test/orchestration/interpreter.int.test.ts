@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { Context } from '@temporalio/activity';
+import { readFileSync } from 'node:fs';
 import { ApplicationFailure, CancelledFailure, WorkflowFailedError } from '@temporalio/client';
+import { historyFromJSON } from '@temporalio/common/lib/proto-utils';
 import { TestWorkflowEnvironment } from '@temporalio/testing';
 import { DefaultLogger, Runtime, Worker, bundleWorkflowCode, type WorkflowBundleWithSourceMap } from '@temporalio/worker';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -10,6 +12,7 @@ import {
   CONTROL_PLANE_TASK_QUEUE,
   INTERPRETER_WORKFLOW_TYPE,
   temporalWorkflowIdFor,
+  type ApprovalStatus,
   type ExecutionSnapshot,
 } from '@forgeops/contracts';
 import type {
@@ -86,7 +89,13 @@ interface Harness {
 }
 
 function harness(
-  options: { dispatch?: (input: DispatchStepInput) => Promise<void>; maximumAttempts?: number; markRunning?: () => Promise<void> } = {},
+  options: {
+    dispatch?: (input: DispatchStepInput) => Promise<void>;
+    maximumAttempts?: number;
+    markRunning?: () => Promise<void>;
+    /** Final status the (simulated) Approvals module reports when the timer expires the approval. */
+    expiryStatus?: ApprovalStatus;
+  } = {},
 ): Harness {
   const calls: string[] = [];
   committed.clear();
@@ -115,7 +124,7 @@ function harness(
     resumeAfterApproval: (_id, stepId) => ok('resumeAfterApproval')(_id, stepId),
     expireApproval: (approvalId) => {
       calls.push(`expireApproval:${approvalId}`);
-      return Promise.resolve();
+      return Promise.resolve({ status: options.expiryStatus ?? 'EXPIRED' });
     },
     completeExecution: ok('completeExecution'),
     failExecution: (_id, failure) => {
@@ -263,6 +272,58 @@ describe('executionInterpreter', () => {
     expect(h.calls.filter((c) => c.startsWith('dispatchStep'))).toEqual([]);
   });
 
+  it('follows an approval that committed before the timeout although its signal was lost (L4)', async () => {
+    const h = harness({ expiryStatus: 'APPROVED' });
+    committed.set('approval-deploy', 'APPROVED');
+    const result = await withWorker(h, async (tq) =>
+      (await start(tq, snapshot([{ id: 'deploy', approval: true }, { id: 'after' }], 2))).result(),
+    );
+    expect(result).toEqual({ status: 'COMPLETED' });
+    expect(h.calls).toEqual([
+      'prepareExecution',
+      'markRunning',
+      'requestApproval:deploy',
+      'expireApproval:approval-deploy',
+      'resumeAfterApproval:deploy',
+      'markStepRunning:deploy',
+      'dispatchStep:deploy',
+      'markStepRunning:after',
+      'dispatchStep:after',
+      'completeExecution',
+    ]);
+    expect(h.calls).not.toContain('markTimedOut:deploy');
+  });
+
+  it('follows a rejection that committed before the timeout (L4)', async () => {
+    const h = harness({ expiryStatus: 'REJECTED' });
+    committed.set('approval-deploy', 'REJECTED');
+    const result = await withWorker(h, async (tq) =>
+      (await start(tq, snapshot([{ id: 'deploy', approval: true }, { id: 'after' }], 2))).result(),
+    );
+    expect(result).toEqual({ status: 'FAILED', stepId: 'deploy' });
+    expect(h.calls.slice(-2)).toEqual(['expireApproval:approval-deploy', 'failExecution:APPROVAL_REJECTED:deploy']);
+    expect(h.calls.filter((c) => c.startsWith('dispatchStep'))).toEqual([]);
+  });
+
+  it('still verifies a committed-first decision: an unverifiable record fails the execution (L4)', async () => {
+    const h = harness({ expiryStatus: 'APPROVED' }); // nothing in `committed`: verification answers UNVERIFIED
+    const result = await withWorker(h, async (tq) =>
+      (await start(tq, snapshot([{ id: 'deploy', approval: true }], 2))).result(),
+    );
+    expect(result).toEqual({ status: 'FAILED', stepId: 'deploy' });
+    expect(h.calls).toContain('failExecution:PERMANENT:deploy');
+    expect(h.calls).not.toContain('resumeAfterApproval:deploy');
+  });
+
+  it('times out as before when the approval was cancelled rather than decided', async () => {
+    const h = harness({ expiryStatus: 'CANCELLED' });
+    const result = await withWorker(h, async (tq) =>
+      (await start(tq, snapshot([{ id: 'deploy', approval: true }], 2))).result(),
+    );
+    expect(result).toEqual({ status: 'TIMED_OUT', stepId: 'deploy' });
+    expect(h.calls.slice(-2)).toEqual(['expireApproval:approval-deploy', 'markTimedOut:deploy']);
+  });
+
   it('fails the execution after retries are exhausted', async () => {
     const h = harness({
       maximumAttempts: 3,
@@ -351,6 +412,24 @@ describe('executionInterpreter', () => {
       const handle = await start(tq, snapshot([{ id: 'prep' }, { id: 'deploy', approval: true }]));
       const approvalId = await h.approvalRequested('deploy');
       await handle.signal(APPROVAL_DECISION_SIGNAL, decision('deploy', approvalId, 'APPROVED'));
+      await handle.result();
+      return handle.fetchHistory();
+    });
+    await expect(Worker.runReplayHistory({ workflowBundle: bundle }, history)).resolves.toBeUndefined();
+  });
+});
+
+describe('interpreter versioning (patched)', () => {
+  it('replays an approval-timeout history recorded before the L4 patch (expireApproval returned nothing)', async () => {
+    const json = readFileSync(resolve(__dirname, 'fixtures/interpreter-approval-timeout-pre-l4.history.json'), 'utf8');
+    await expect(Worker.runReplayHistory({ workflowBundle: bundle }, historyFromJSON(JSON.parse(json)))).resolves.toBeUndefined();
+  });
+
+  it('replays a history that took the committed-decision-wins path', async () => {
+    const h = harness({ expiryStatus: 'APPROVED' });
+    committed.set('approval-deploy', 'APPROVED');
+    const history = await withWorker(h, async (tq) => {
+      const handle = await start(tq, snapshot([{ id: 'deploy', approval: true }], 2));
       await handle.result();
       return handle.fetchHistory();
     });

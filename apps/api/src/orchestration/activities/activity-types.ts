@@ -1,4 +1,4 @@
-import type { FailureCategory, WorkflowStep } from '@forgeops/contracts';
+import type { ApprovalStatus, FailureCategory, WorkflowStep } from '@forgeops/contracts';
 
 /**
  * Shapes exchanged between the interpreter workflow and the control-plane activities.
@@ -61,7 +61,12 @@ export interface ControlActivities {
   /** Reads the committed decision from Approvals; a signal alone never releases a gated step. */
   verifyApprovalDecision(input: { executionId: string; stepId: string; approvalId: string }): Promise<VerifiedApprovalDecision>;
   resumeAfterApproval(executionId: string, stepId: string): Promise<void>;
-  expireApproval(approvalId: string): Promise<void>;
+  /**
+   * Expires a still-PENDING approval and returns its final status. APPROVED / REJECTED means a human decision
+   * committed before the timeout (its signal may be late or lost); the interpreter then follows that decision.
+   * Histories recorded before this change hold no result (undefined).
+   */
+  expireApproval(approvalId: string): Promise<ApprovalExpiryResult>;
   completeExecution(executionId: string): Promise<void>;
   failExecution(executionId: string, failure: { category: FailureCategory; reason: string; stepId?: string }): Promise<void>;
   markTimedOut(executionId: string, failure: { reason: string; stepId?: string }): Promise<void>;
@@ -70,6 +75,10 @@ export interface ControlActivities {
 }
 
 export type VerifiedApprovalDecision = 'APPROVED' | 'REJECTED' | 'UNVERIFIED';
+
+export interface ApprovalExpiryResult {
+  status: ApprovalStatus;
+}
 
 export interface DispatchActivities {
   dispatchStep(input: DispatchStepInput): Promise<DispatchStepResult>;

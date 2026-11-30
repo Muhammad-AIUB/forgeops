@@ -19,6 +19,11 @@ const unavailable = (): AppError => AppError.unavailable('TEMPORAL_UNAVAILABLE',
 const CONNECT_TIMEOUT_MS = 5_000;
 /** Deadline for health RPCs. */
 const HEALTH_DEADLINE_MS = 3_000;
+/**
+ * Deadline for an approval signal RPC once connected (L4.1). Keeps one delivery attempt (connect + signal)
+ * well inside the approval redelivery backoff, so attempts on the same decision do not overlap.
+ */
+const SIGNAL_DEADLINE_MS = 5_000;
 /** temporal.api.enums.v1 values (numeric, to avoid a direct dependency on @temporalio/proto). */
 const TASK_QUEUE_KIND_NORMAL = 1;
 const TASK_QUEUE_TYPE_WORKFLOW = 1;
@@ -66,9 +71,11 @@ export class TemporalClientGateway extends TemporalGateway implements OnApplicat
   }
 
   async signalApprovalDecision(executionId: string, signal: ApprovalDecisionSignal): Promise<void> {
-    const { client } = await this.connect();
+    const { client, connection } = await this.connect();
     try {
-      await client.workflow.getHandle(temporalWorkflowIdFor(executionId)).signal(APPROVAL_DECISION_SIGNAL, signal);
+      await connection.withDeadline(Date.now() + SIGNAL_DEADLINE_MS, () =>
+        client.workflow.getHandle(temporalWorkflowIdFor(executionId)).signal(APPROVAL_DECISION_SIGNAL, signal),
+      );
     } catch (err) {
       throw this.toAppError(err, 'signalApprovalDecision');
     }

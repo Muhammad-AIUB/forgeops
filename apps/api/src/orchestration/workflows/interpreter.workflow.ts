@@ -99,12 +99,24 @@ export async function executionInterpreter(snapshot: ExecutionSnapshot): Promise
           () => decisions.get(step.id)?.approvalId === approvalId,
           snapshot.approvalTimeoutSeconds * 1000,
         );
-        if (!decided) {
-          await control.expireApproval(approvalId);
-          await control.markTimedOut(executionId, { reason: 'Approval timed out', stepId: step.id });
-          return { status: 'TIMED_OUT', stepId: step.id };
+        let decision: 'APPROVED' | 'REJECTED' | 'UNVERIFIED';
+        if (decided) {
+          decision = decisions.get(step.id)!.decision;
+        } else {
+          const expiry = await control.expireApproval(approvalId);
+          // Security review L4: the Approvals record settles a race between the timeout and a human decision.
+          // A decision that committed before the expiry wins even if its signal is late or was lost; it is
+          // then verified like a signalled one. Histories recorded before this patch keep the old path.
+          const committedStatus = expiry?.status;
+          if (
+            !patched('approval-timeout-honours-committed-decision') ||
+            (committedStatus !== 'APPROVED' && committedStatus !== 'REJECTED')
+          ) {
+            await control.markTimedOut(executionId, { reason: 'Approval timed out', stepId: step.id });
+            return { status: 'TIMED_OUT', stepId: step.id };
+          }
+          decision = committedStatus;
         }
-        let decision: 'APPROVED' | 'REJECTED' | 'UNVERIFIED' = decisions.get(step.id)!.decision;
         // Security review M3: the committed Approvals record is authoritative, not the signal itself.
         // A forged signal, or one delivered before the decision committed, cannot release the step.
         if (patched('verify-approval-decision')) {
