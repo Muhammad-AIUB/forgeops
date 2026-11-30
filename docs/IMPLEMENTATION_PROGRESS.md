@@ -40,7 +40,8 @@ All rows were re-run on 2026-11-30 after the approval decision atomicity change 
 | Playwright browser E2E (`--forbid-only`, Chromium, real stack) | 13 / 13 passed — the brief's 14 journeys + rejection + logout + two-user draft conflict |
 | L4 live checks (real stack; one extra API instance with a 60 s approval timeout, one whose Temporal address is unreachable) | 22 / 22 passed: decision persisted with 200 while the API cannot reach Temporal, Control Plane Worker redelivered it (~25 s) and the execution completed; duplicate 409; timeout-first, decision-just-before-timeout with a lost signal (interpreter followed the record), and three deadline races — execution, approval and audit always agreed; no undelivered decision left. UI checked in the browser through the unreachable-Temporal API: approve shows Approved, execution completed after redelivery |
 | L4.1 live checks (real stack; extra API instance whose Temporal address is unreachable) | Approve / reject response with Temporal unreachable: before 5078–5358 ms (median 5250, n = 6), after 33–159 ms (median 49, n = 6); with Temporal reachable: before 67–94 ms (median 78), after 31–59 ms (median 49). All 12 executions of the "after" run reached the expected COMPLETED / FAILED; duplicate decisions answered 409. Crash checks: (A) outage API killed right after 3 commits → worker delivered all 3, executions COMPLETED; (B) Control Plane Worker stopped while 3 decisions committed → rows stayed undelivered (attempts 1) for 40 s, delivered after the worker restarted, executions COMPLETED; (C) two Control Plane Workers running → 4 decisions each claimed by exactly one worker (attempts 2 = API claim + one worker claim), executions COMPLETED. No undelivered decision left |
-| Typecheck (`tsc --noEmit`, incl. `typecheck:e2e`) | api, worker-runtime, web, contracts clean (L4 and L4.1: `npm run typecheck` and `npm run lint` exit 0; note that no workspace defines a `lint` script yet, so `npm run lint` currently checks nothing) |
+| Typecheck (`tsc --noEmit`, incl. `typecheck:e2e`) | api, worker-runtime, web, contracts clean (`npm run typecheck`, `typecheck:e2e`; re-run after L4.2) |
+| Lint (ESLint 10, L4.2) | `npm run lint` exit 0: 211 files inspected (contracts 8, api 115, web 78, worker-runtime 6, root scripts + config 4), 0 errors, 0 warnings. Gate verified: deliberate violations in disposable files → exit 1, both reported; workspace without a `lint` script → exit 1; ignored/empty target → exit 2. Before L4.2 `npm run lint` linted nothing (see below) |
 | Builds | all workspaces build; web bundle warning (640 kB single chunk) |
 | Migration tests | fresh database (idempotent, columns match the module schemas, revision ≥ 1 enforced), upgrade of a pre-0002 database holding drafts and published versions (all get revision 1), and (L4) upgrade of a pre-0003 database holding approvals in every status (earlier decisions marked delivered, decider check enforced) |
 
@@ -102,6 +103,12 @@ Open — low priority:
 - Provisional local-development defaults for the ADR-021 open points and the approval timeout (plan §9).
 - Commit and push at the end of each phase.
 
+## Lint quality gate (L4.2, 2026-11-30)
+
+Before: the root `lint` script was `npm run lint --workspaces --if-present`, no workspace defined `lint`, and ESLint was not installed, so the command did nothing and exited 0; CI did not call it either.
+
+Now: ESLint 10 flat config (`eslint.config.mjs`; `recommended` + typescript-eslint `recommended`, React hook rules for the web app, per-environment globals, not type-aware), a `lint` script in every workspace (`eslint . --max-warnings 0`), root `npm run lint` = all workspaces (no `--if-present`) then `lint:root`, and a separate `lint` job in `.github/workflows/ci.yml`. Dev dependencies (root, exact versions): `eslint`, `@eslint/js`, `typescript-eslint`, `globals`, `eslint-plugin-react-hooks`. Five genuine findings fixed without behaviour change: two useless initial assignments (`Tabs.tsx`, `lib/api.ts`), an unused import (`TeamPage.tsx`), an unused test constant (`WorkflowBuilderPage.test.tsx`), an unnecessary regex escape (`contracts/src/api.ts`, same matches). Reasons added to four existing `exhaustive-deps` disable comments. Details: `docs/CI.md` "Lint". The `lint` job has not yet run on a GitHub-hosted runner.
+
 ## Known issues and technical debt
 
 - The builder seeds its state once from the cached workflow; if the cache is stale when it opens, the first save is a (safe) 409 instead of showing the newer draft up front. Edits typed while "Load latest draft" is in flight are replaced by the loaded draft.
@@ -112,6 +119,7 @@ Open — low priority:
 - Worker Runtime replay cache is in memory; dispatch keys are local-development keys (ADR-021 open points 1–2).
 - PENDING approvals past `expiresAt` show as EXPIRED in reads before the interpreter expires them.
 - Audit `action` filter is exact match only.
+- Lint is syntax-level only (not type-aware): rules such as `no-floating-promises` are not enforced. `eslint-plugin-react-hooks` 7 brings Babel into the dev dependencies (React Compiler analysis); only its two classic hook rules are enabled.
 - Approval signal redelivery runs only inside the Control Plane Worker process. If that process is down, signals wait (the approval timer's record check still applies the decision, at the latest when the approval times out). Redelivery has no attempt limit or alert; `signal_attempts` and `signal_last_attempt_at` are visible only in the database (no metric, health check or dashboard yet).
 - A decision whose execution is still marked WAITING_FOR_APPROVAL but whose Temporal workflow no longer exists (for example after the in-memory dev server restarted) fails every attempt with `EXECUTION_NOT_ACTIVE` and is retried every 5 min indefinitely; nothing marks it as given up.
 - When Temporal is down or slow, an execution resumes up to roughly 10 s (minimum age) + 15 s (scan interval) after Temporal is back, longer once the backoff has grown (up to 5 min between attempts). The approve / reject response itself no longer waits (L4.1).

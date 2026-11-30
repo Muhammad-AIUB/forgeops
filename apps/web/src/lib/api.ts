@@ -149,7 +149,7 @@ const GENERIC_STATUS_MESSAGES: Record<number, string> = {
 };
 
 async function toApiError(res: Response): Promise<ApiError> {
-  let parsed: unknown = null;
+  let parsed: unknown;
   try {
     const text = await res.text();
     parsed = text ? JSON.parse(text) : null;

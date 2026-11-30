@@ -97,6 +97,7 @@ Cookies use `Secure=false` on plain local HTTP (`COOKIE_SECURE=false`). Any HTTP
 
 | Suite | Command |
 |---|---|
+| Lint (ESLint, all workspaces + root scripts; one workspace: `npm run lint -w <name>`; details in `docs/CI.md` "Lint") | `npm run lint` |
 | Contracts (unit) | `npm run test -w @forgeops/contracts` |
 | API unit + integration (Testcontainers PostgreSQL; Temporal tests use the local `temporal.exe`) | `npm run test -w @forgeops/api` |
 | Worker Runtime | `npm run test -w @forgeops/worker-runtime` |

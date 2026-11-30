@@ -37,6 +37,26 @@ env:
   npm_config_audit: 'false'
 
 jobs:
+  # Its own job, so lint runs and reports even when a test job fails (and vice versa). ESLint is not
+  # type-aware, so it needs no contracts build. `npm run lint` fails if any workspace has no `lint`
+  # script (no --if-present), if ESLint reports any error or warning (--max-warnings 0), or if a lint
+  # target matches no files; it cannot pass without inspecting files. See docs/CI.md "Lint".
+  lint:
+    name: Lint (ESLint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: ESLint (all workspaces and root scripts)
+        run: npm run lint
+
   unit:
     name: Typecheck and unit tests
     runs-on: ubuntu-latest
