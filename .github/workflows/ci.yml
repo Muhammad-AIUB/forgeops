@@ -1,0 +1,244 @@
+# ForgeOps CI: runs the existing test suites on pushes to main and on pull requests.
+# Everything runs on GitHub-hosted runners against throwaway services created inside the job
+# (Testcontainers / service-container PostgreSQL, an ephemeral Temporal dev server). CI never
+# connects to any shared or production database or service, and uses no repository secrets:
+# per-run credentials are generated inside the job and masked. See docs/CI.md.
+#
+# Security notes:
+# - `pull_request` (never `pull_request_target`): fork PRs run with a read-only token and no secrets.
+# - No untrusted event data (titles, branch names, bodies) is interpolated into any `run:` script.
+# - Third-party actions are pinned to full commit SHAs (tag in the trailing comment).
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**/*.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Superseded PR runs are cancelled; every push to main gets a complete run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # Explicit bash => `bash --noprofile --norc -eo pipefail {0}`: any failing command or pipe fails the step.
+    shell: bash
+
+env:
+  CI: 'true'
+  npm_config_fund: 'false'
+  npm_config_audit: 'false'
+
+jobs:
+  unit:
+    name: Typecheck and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # Other workspaces import @forgeops/contracts from its dist; every later step needs this build.
+      - id: contracts
+        name: Build contracts
+        run: npm run build -w @forgeops/contracts
+      # Each check below runs even if another one failed, so one CI run reports every failure;
+      # any failed step still fails the job. Steps are skipped (shown as skipped) only if the build failed.
+      - name: Typecheck all workspaces
+        if: ${{ !cancelled() && steps.contracts.outcome == 'success' }}
+        run: npm run typecheck --workspaces --if-present
+      - name: Typecheck browser E2E suite
+        if: ${{ !cancelled() && steps.contracts.outcome == 'success' }}
+        run: npm run typecheck:e2e -w @forgeops/web
+      - name: Contracts tests
+        if: ${{ !cancelled() && steps.contracts.outcome == 'success' }}
+        run: npm run test -w @forgeops/contracts
+      - name: Worker Runtime tests
+        if: ${{ !cancelled() && steps.contracts.outcome == 'success' }}
+        run: npm run test -w @forgeops/worker-runtime
+      - name: Web tests
+        if: ${{ !cancelled() && steps.contracts.outcome == 'success' }}
+        run: npm run test -w @forgeops/web
+      - name: API unit tests
+        if: ${{ !cancelled() && steps.contracts.outcome == 'success' }}
+        run: npm run test:unit -w @forgeops/api
+
+  api-integration:
+    name: API integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Cache Temporal CLI archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.temporal-cli-archive
+          key: temporal-cli-archive-1.10.1-linux-amd64
+      # Verifies the archive's SHA-256 on every run and sets TEMPORAL_CLI_PATH for the interpreter tests.
+      - run: bash scripts/ci/install-temporal-cli.sh
+      - run: npm ci
+      - run: npm run build -w @forgeops/contracts
+      # Testcontainers starts an isolated postgres:16-alpine container through the runner's Docker.
+      - name: API integration tests (Testcontainers PostgreSQL + ephemeral Temporal)
+        run: npm run test:integration -w @forgeops/api
+
+  full-stack:
+    name: Full-stack smoke and browser E2E
+    # Expensive: only after the cheaper suites pass. If either fails this job shows as skipped and the
+    # workflow result is still a failure.
+    needs: [unit, api-integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: forgeops
+          # Throwaway database that exists only for this job; not a secret.
+          POSTGRES_PASSWORD: forgeops-ci-only
+          POSTGRES_DB: forgeops_ci
+        ports:
+          - 5432:5432
+        # The runner waits for this health check before the first step runs.
+        options: >-
+          --health-cmd "pg_isready -U forgeops -d forgeops_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Cache Temporal CLI archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.temporal-cli-archive
+          key: temporal-cli-archive-1.10.1-linux-amd64
+      - run: bash scripts/ci/install-temporal-cli.sh
+      - run: npm ci
+
+      - name: Resolve Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium
+      - name: Install Chromium and system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Install Chromium system dependencies (browser cached)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+
+      - name: Build all workspaces
+        run: npm run build
+
+      # Per-run, job-local configuration. The Owner and member passwords are random for every run and
+      # masked in the log; the dispatch keys are generated fresh into the git-ignored .secrets/ directory.
+      # LOGIN_RATE_LIMIT_PER_MINUTE is raised for this throwaway stack only, because the smoke test and the
+      # browser suite log in several users from the same IP within a minute. The rate limits themselves are
+      # tested by the API integration tests, which build their own config (hardening test: limit 3) and
+      # never read this file.
+      - name: Configure the job-local stack
+        run: |
+          npm run keys:generate
+          owner_password="$(openssl rand -base64 24)"
+          member_password="$(openssl rand -base64 24)"
+          echo "::add-mask::${owner_password}"
+          echo "::add-mask::${member_password}"
+          umask 077
+          cat > apps/api/.env <<EOF
+          NODE_ENV=development
+          PORT=3000
+          LOG_LEVEL=info
+          DATABASE_URL=postgres://forgeops:forgeops-ci-only@127.0.0.1:5432/forgeops_ci
+          COOKIE_SECURE=false
+          TEMPORAL_ADDRESS=127.0.0.1:7233
+          TEMPORAL_NAMESPACE=default
+          TEMPORAL_ENABLED=true
+          WORKER_RUNTIME_URL=http://127.0.0.1:4100
+          DISPATCH_PRIVATE_KEY_PATH=../../.secrets/control-plane-ed25519.pem
+          WORKER_RUNTIME_PUBLIC_KEY_PATH=../../.secrets/worker-runtime-ed25519.pub.pem
+          APPROVAL_TIMEOUT_SECONDS=86400
+          LOGIN_RATE_LIMIT_PER_MINUTE=30
+          BOOTSTRAP_OWNER_EMAIL=owner@forgeops.local
+          BOOTSTRAP_OWNER_PASSWORD=${owner_password}
+          BOOTSTRAP_OWNER_NAME=CI Owner
+          E2E_OPERATOR_PASSWORD=${member_password}
+          EOF
+
+      - name: Migrate and seed the job-local database
+        run: |
+          npm run db:migrate -w @forgeops/api
+          npm run db:seed -w @forgeops/api
+
+      # Background processes are stopped by the runner's orphan-process cleanup at the end of the job.
+      - name: Start the stack in the background
+        run: |
+          logs="$RUNNER_TEMP/stack-logs"
+          mkdir -p "$logs"
+          # In-memory Temporal dev server, loopback only, no Web UI (ADR-017).
+          nohup temporal server start-dev --ip 127.0.0.1 --headless > "$logs/temporal.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if temporal operator cluster health --address 127.0.0.1:7233 > /dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          # Fails the step if Temporal never became healthy.
+          temporal operator cluster health --address 127.0.0.1:7233
+          nohup npm run start -w @forgeops/worker-runtime > "$logs/worker-runtime.log" 2>&1 &
+          nohup npm run start:control-plane-worker -w @forgeops/api > "$logs/control-plane-worker.log" 2>&1 &
+          nohup npm run start -w @forgeops/api > "$logs/api.log" 2>&1 &
+          nohup npm run dev -w @forgeops/web > "$logs/web.log" 2>&1 &
+
+      # Fails if any process is not up, or /system/health is not "healthy", within 3 minutes.
+      - name: Wait for a healthy stack
+        run: node --env-file=apps/api/.env scripts/ci/wait-for-stack.mjs
+
+      - name: Full-stack smoke test
+        id: smoke
+        run: node --env-file=apps/api/.env scripts/e2e-smoke.mjs
+
+      # Runs even if the smoke test failed, so both results are reported; either failure fails the job.
+      # --forbid-only fails the run if a committed test.only would otherwise silently narrow the suite.
+      - name: Playwright browser E2E (Chromium)
+        if: ${{ !cancelled() && steps.smoke.outcome != 'skipped' }}
+        run: npm run e2e -w @forgeops/web -- --forbid-only
+
+      # Diagnostics only on failure. Logs are pino JSON with credentials/cookies redacted; the passwords are
+      # per-run values for a database that is destroyed with the job. Session state files (e2e/.auth) are
+      # never uploaded.
+      - name: Upload stack logs and Playwright results
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-stack-diagnostics
+          path: |
+            ${{ runner.temp }}/stack-logs/
+            apps/web/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
