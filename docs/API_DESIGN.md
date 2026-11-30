@@ -162,13 +162,26 @@ truth (security review L4):
 - Concurrent decisions, the approval timeout and an execution cancel all
   queue on the approval row lock. Exactly one of them changes the
   approval; the others see the final status.
-- Response 200 with the decided `ApprovalDto` once the transaction has
-  committed. The Temporal signal is sent after the commit. If Temporal
-  cannot be reached, the decision still stands (200) and the signal is
-  redelivered by the Control Plane Worker until it is delivered or no
-  longer needed. If the approval timer fires first, the interpreter reads
-  the committed decision and follows it, so a lost signal never loses a
-  decision.
+- Response 200 with the decided `ApprovalDto` as soon as the transaction
+  has committed. The response does not wait for Temporal (L4.1). A 200
+  means the decision is recorded. It does not mean the execution has
+  resumed yet: the execution's status changes when the interpreter acts
+  on the decision.
+- Temporal delivery is asynchronous and at-least-once. After the commit
+  the API process claims the decision and starts one signal attempt in
+  the background; this attempt only makes delivery faster. Reliability
+  comes from the committed "undelivered" marker: the Control Plane Worker
+  scans for undelivered decisions every 15 s and redelivers them until
+  Execution confirms the signal or reports that the execution no longer
+  waits for it. Retries back off exponentially (10 s, doubling, capped at
+  5 min). If the API process stops after the commit, or Temporal is
+  unreachable, the decision is still delivered later. A decision can be
+  signalled more than once (for example after a crash between the signal
+  and the marker update); this is harmless, because the interpreter keeps
+  one decision per step and checks it against the committed record.
+- If the approval timer fires before the signal arrives, the interpreter
+  reads the committed decision and follows it, so a late or lost signal
+  never loses a decision.
 
 Errors:
 - 409 `APPROVAL_ALREADY_DECIDED` (`details.status` is the final status):
