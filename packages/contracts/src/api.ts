@@ -124,7 +124,7 @@ export const repositoryMetadataSchema = z
   .object({
     provider: z.enum(['github', 'gitlab', 'bitbucket', 'other']),
     url: z.string().trim().url().max(500).refine((u) => u.startsWith('https://'), 'Repository URL must use https'),
-    defaultBranch: z.string().trim().min(1).max(100).regex(/^[A-Za-z0-9._\/-]+$/),
+    defaultBranch: z.string().trim().min(1).max(100).regex(/^[A-Za-z0-9._/-]+$/),
   })
   .strict();
 

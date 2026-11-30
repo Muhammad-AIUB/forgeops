@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.build.json",
     "build:watch": "tsc -p tsconfig.build.json --watch --preserveWatchOutput",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint . --max-warnings 0",
     "start": "node --env-file=.env dist/main.js",
     "start:watch": "node --env-file=.env --watch dist/main.js",
     "start:control-plane-worker": "node --env-file=.env dist/control-plane-worker.js",

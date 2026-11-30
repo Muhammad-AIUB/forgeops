@@ -17,7 +17,6 @@ import { EmptyState, ErrorState, InlineError } from '../../components/ui/States'
 import { DataTable, type Column } from '../../components/ui/Table';
 import { useToast } from '../../components/ui/Toast';
 import { DebouncedSearch } from '../../components/domain/DebouncedSearch';
-import { RoleBadge } from '../../components/domain/status';
 
 const PAGE_SIZE = 25;
 const ROLE_LABEL: Record<Role, string> = { OWNER: 'Owner', OPERATOR: 'Operator' };
@@ -34,6 +33,7 @@ function AddMemberDialog({ open, onClose }: { open: boolean; onClose: () => void
       setErrors({});
       create.reset();
     }
+    // reset only when the dialog opens
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
