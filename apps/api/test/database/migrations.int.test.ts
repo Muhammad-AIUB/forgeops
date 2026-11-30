@@ -137,7 +137,7 @@ describe('draft revision migration on an existing database', () => {
     );
     await pool.query(`insert into workflow_versions (workflow_id, status, definition, created_by) values ($1, 'DRAFT', '{"steps":[]}', gen_random_uuid())`, [wf]);
 
-    // Upgrade with the real migration folder: only 0002 is pending. Adding the column does not fire the
+    // Upgrade with the real migration folder: 0002 and later are pending. Adding the column does not fire the
     // published-version immutability trigger.
     await migrate(drizzle(pool), { migrationsFolder: MIGRATIONS });
     const after = await pool.query<{ status: string; revision: number }>(
@@ -156,5 +156,84 @@ describe('draft revision migration on an existing database', () => {
     expect((await pool.query(`select revision from workflow_versions where status = 'DRAFT'`)).rows[0].revision).toBe(2);
     // Published rows stay immutable after the upgrade.
     await expect(pool.query(`update workflow_versions set revision = 2 where status = 'PUBLISHED'`)).rejects.toThrow(/immutable/);
+  });
+});
+
+/** A new, empty database in the test container. */
+async function freshDatabase(name: string): Promise<Pool> {
+  const admin = new Client({ connectionString: inject('databaseUrl') });
+  await admin.connect();
+  await admin.query(`DROP DATABASE IF EXISTS ${name}`);
+  await admin.query(`CREATE DATABASE ${name}`);
+  await admin.end();
+  const u = new URL(inject('databaseUrl'));
+  u.pathname = `/${name}`;
+  return new Pool({ connectionString: u.toString(), max: 1 });
+}
+
+/** A temporary migrations folder holding copies of the given historical migrations (never modified). */
+function migrationsUpTo(tags: string[]): string {
+  const folder = mkdtempSync(path.join(tmpdir(), 'forgeops-migrations-'));
+  mkdirSync(path.join(folder, 'meta'));
+  for (const tag of tags) copyFileSync(path.join(MIGRATIONS, `${tag}.sql`), path.join(folder, `${tag}.sql`));
+  const journal = JSON.parse(readFileSync(path.join(MIGRATIONS, 'meta/_journal.json'), 'utf8')) as { entries: Array<{ tag: string }> };
+  journal.entries = journal.entries.filter((e) => tags.includes(e.tag));
+  writeFileSync(path.join(folder, 'meta/_journal.json'), JSON.stringify(journal));
+  return folder;
+}
+
+/**
+ * Upgrade path for 0003 (approval decision signal outbox, security review L4): decisions recorded before it
+ * were signalled inside their transaction, so they must not be redelivered after the upgrade.
+ */
+describe('approval signal outbox migration on an existing database', () => {
+  let pool: Pool;
+  let oldFolder: string;
+
+  beforeAll(async () => {
+    pool = await freshDatabase('forgeops_migration_upgrade_0003');
+    oldFolder = migrationsUpTo(['0000_initial_schema', '0001_db_guards', '0002_draft_revision']);
+  });
+  afterAll(async () => {
+    await pool.end();
+    rmSync(oldFolder, { recursive: true, force: true });
+  });
+
+  it('marks earlier decisions as delivered, leaves the rest undelivered and enforces a named decider', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: oldFolder });
+    const insert = (status: string, decided: boolean) =>
+      pool.query<{ id: string }>(
+        `insert into approval_requests (execution_id, workflow_id, workflow_name, version_number, step_id, step_name, activity_type,
+           risk, simulated, step_inputs, requested_by, expires_at, status, decided_by, decided_at)
+         values (gen_random_uuid(), gen_random_uuid(), 'wf', 1, 'deploy', 'Deploy', 'release.simulated-deploy', 'high', true, '{}',
+           gen_random_uuid(), now() + interval '1 hour', $1, $2, $3) returning id`,
+        [status, decided ? '00000000-0000-4000-8000-000000000001' : null, decided || status !== 'PENDING' ? new Date('2026-11-01T10:00:00Z') : null],
+      );
+    for (const [status, decided] of [['PENDING', false], ['APPROVED', true], ['REJECTED', true], ['EXPIRED', false], ['CANCELLED', false]] as const) {
+      await insert(status, decided);
+    }
+
+    await migrate(drizzle(pool), { migrationsFolder: MIGRATIONS });
+    const { rows } = await pool.query(
+      `select status, signal_delivered_at = decided_at as delivered_at_decision, signal_delivered_at is null as undelivered, signal_attempts
+       from approval_requests order by status`,
+    );
+    expect(rows).toEqual([
+      { status: 'APPROVED', delivered_at_decision: true, undelivered: false, signal_attempts: 0 },
+      { status: 'CANCELLED', delivered_at_decision: null, undelivered: true, signal_attempts: 0 },
+      { status: 'EXPIRED', delivered_at_decision: null, undelivered: true, signal_attempts: 0 },
+      { status: 'PENDING', delivered_at_decision: null, undelivered: true, signal_attempts: 0 },
+      { status: 'REJECTED', delivered_at_decision: true, undelivered: false, signal_attempts: 0 },
+    ]);
+    // Nothing from before the upgrade is in the redelivery scan.
+    const pending = await pool.query(
+      `select count(*)::int as n from approval_requests where status in ('APPROVED', 'REJECTED') and signal_delivered_at is null`,
+    );
+    expect(pending.rows[0].n).toBe(0);
+    await expect(pool.query(`update approval_requests set status = 'APPROVED' where status = 'PENDING'`)).rejects.toThrow(
+      /approval_requests_decided_by_check/,
+    );
+    const index = await pool.query(`select 1 from pg_indexes where indexname = 'approval_requests_signal_pending_idx'`);
+    expect(index.rowCount).toBe(1);
   });
 });

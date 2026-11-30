@@ -22,6 +22,13 @@
       "when": 1796052365435,
       "tag": "0002_draft_revision",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796056219273,
+      "tag": "0003_approval_decision_signal_outbox",
+      "breakpoints": true
     }
   ]
 }
