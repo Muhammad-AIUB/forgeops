@@ -37,8 +37,12 @@ export const approvalRequests = pgTable(
     comment: text('comment'),
     /** When the decision signal reached Execution (signalled, or no longer needed). NULL = still to deliver. */
     signalDeliveredAt: timestamp('signal_delivered_at', { withTimezone: true }),
-    /** Delivery attempts made so far (post-commit attempt plus redeliveries). */
+    /**
+     * Delivery attempts claimed so far (post-commit attempt plus redeliveries). Counted when an attempt is
+     * claimed, before Temporal is called (L4.1), so an attempt cut short by a crash still counts.
+     */
     signalAttempts: integer('signal_attempts').notNull().default(0),
+    /** When the latest attempt was claimed; with `signalAttempts` it sets the redelivery backoff. */
     signalLastAttemptAt: timestamp('signal_last_attempt_at', { withTimezone: true }),
   },
   (t) => [
