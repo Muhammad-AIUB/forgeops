@@ -228,7 +228,6 @@ describe('WorkflowBuilderPage', () => {
         changeNote: null,
       };
     }
-    const MINE: WorkflowDefinition = { steps: [logStep('mine', 'from me')] };
     const THEIRS: WorkflowDefinition = { steps: [logStep('theirs', 'from someone else')] };
     const conflict409 = (expectedRevision: number, currentRevision: number) =>
       apiError(409, 'DRAFT_REVISION_CONFLICT', 'The draft was changed by someone else.', {

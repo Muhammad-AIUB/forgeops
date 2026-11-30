@@ -22,6 +22,7 @@ import {
 } from '@forgeops/contracts';
 import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
 import { APP_CONFIG, type AppConfig } from '../../common/config/config';
+import type { Tx } from '../../common/database/database.module';
 import { AppError } from '../../common/errors/app-error';
 import { offsetOf, toPage } from '../../common/http/pagination';
 import { AuditService } from '../audit/audit.service';
@@ -425,22 +426,38 @@ export class ExecutionService {
   // ---------------------------------------------------------------- approvals (public interface for Approvals)
 
   /**
-   * Validates that the execution is waiting on this approval and signals the interpreter (ADR-007 F1).
-   * Approvals calls this inside its decision transaction; any error rolls the decision back.
+   * Part of the Approvals decision transaction (security review L4): locks the execution row in the caller's
+   * transaction and checks that it is waiting for exactly this approval. Lock order is always approval row →
+   * execution row. Holding the lock until the decision commits serialises the decision with cancel, timeout
+   * and resume, which all lock the execution row first. Writes nothing; Temporal is not called here.
    */
-  async applyApprovalDecision(input: ApplyApprovalDecisionInput): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      const row = await this.store.lock(tx, input.executionId);
-      if (row.status !== 'WAITING_FOR_APPROVAL' || row.pendingApprovalId !== input.approvalId || row.currentStepId !== input.stepId) {
-        throw AppError.conflict(
-          'EXECUTION_NOT_WAITING_FOR_APPROVAL',
-          `The execution is ${row.status} and is not waiting for this approval.`,
-          { status: row.status },
-        );
-      }
-      const { executionId: _id, ...signal } = input;
-      await this.callGateway(() => this.gateway.signalApprovalDecision(input.executionId, signal));
-    });
+  async assertAwaitingApproval(tx: Tx, input: { executionId: string; approvalId: string; stepId: string }): Promise<void> {
+    const row = await this.store.lock(tx, input.executionId);
+    if (row.status !== 'WAITING_FOR_APPROVAL' || row.pendingApprovalId !== input.approvalId || row.currentStepId !== input.stepId) {
+      throw AppError.conflict(
+        'EXECUTION_NOT_WAITING_FOR_APPROVAL',
+        `The execution is ${row.status} and is not waiting for this approval.`,
+        { status: row.status },
+      );
+    }
+  }
+
+  /**
+   * Delivers a committed approval decision to the interpreter (ADR-007 F1: only Execution signals Temporal).
+   * Called after the decision has committed, and again by redelivery, so it must be safe to repeat: the
+   * interpreter keeps one decision per step and verifies it against the committed record.
+   * Returns `not_waiting` without signalling when the execution has already moved on (resumed, timed out,
+   * cancelled or failed): the signal is no longer needed. Throws 503 TEMPORAL_UNAVAILABLE when the signal fails.
+   */
+  async deliverApprovalDecision(input: ApplyApprovalDecisionInput): Promise<'signalled' | 'not_waiting'> {
+    const row = await this.store.find(input.executionId);
+    if (!row) throw executionNotFound();
+    if (row.status !== 'WAITING_FOR_APPROVAL' || row.pendingApprovalId !== input.approvalId || row.currentStepId !== input.stepId) {
+      return 'not_waiting';
+    }
+    const { executionId: _id, ...signal } = input;
+    await this.callGateway(() => this.gateway.signalApprovalDecision(input.executionId, signal));
+    return 'signalled';
   }
 
   /** Authoritative execution + step data for creating an approval request. */

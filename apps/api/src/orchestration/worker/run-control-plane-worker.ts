@@ -4,7 +4,9 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { Logger as PinoLogger } from 'nestjs-pino';
 import { CONTROL_PLANE_TASK_QUEUE } from '@forgeops/contracts';
 import type { AppConfig } from '../../common/config/config';
+import { ApprovalsService } from '../../modules/approvals/approvals.service';
 import { ControlPlaneActivities, createActivityHandlers } from '../activities/control-plane.activities';
+import { startApprovalSignalRedelivery } from './approval-signal-redelivery';
 import { ControlPlaneWorkerModule } from './control-plane-worker.module';
 
 /** Compiled interpreter workflow (dist/orchestration/workflows/interpreter.workflow.js at runtime). */
@@ -45,7 +47,13 @@ export async function runControlPlaneWorker(config: AppConfig): Promise<void> {
       shutdownGraceTime: '30 seconds',
     });
     logger.log(`Control Plane Worker polling task queue "${CONTROL_PLANE_TASK_QUEUE}" in namespace "${config.TEMPORAL_NAMESPACE}"`);
-    await worker.run();
+    const approvals = app.get(ApprovalsService);
+    const stopRedelivery = startApprovalSignalRedelivery(() => approvals.redeliverPendingDecisions(), logger);
+    try {
+      await worker.run();
+    } finally {
+      stopRedelivery();
+    }
     logger.log('Control Plane Worker stopped');
   } finally {
     await connection?.close();

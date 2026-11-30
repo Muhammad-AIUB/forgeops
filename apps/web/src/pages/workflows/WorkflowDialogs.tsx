@@ -118,6 +118,7 @@ export function EditWorkflowDialog({ open, onClose, workflow }: { open: boolean;
       setErrors({});
       update.reset();
     }
+    // reset only when the dialog opens
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -180,6 +181,7 @@ export function DuplicateWorkflowDialog({ open, onClose, workflow }: { open: boo
       setError(null);
       duplicate.reset();
     }
+    // reset only when the dialog opens
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -257,6 +259,7 @@ export function RunWorkflowDialog({
       start.reset();
       setVersionId(defaultVersionId ?? workflow.latestPublishedVersionId ?? '');
     }
+    // reset only when the dialog opens (a new idempotency key per opening)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 

@@ -23,6 +23,8 @@ export class FakeTemporalGateway extends TemporalGateway {
   health: ComponentHealthDto[] | Error | null = null;
   /** Optional hook run inside startExecution (e.g. to simulate a cancel racing the start). */
   onStart: ((snapshot: ExecutionSnapshot) => Promise<void>) | null = null;
+  /** When set, signalApprovalDecision waits for this promise first (a slow or hanging Temporal). */
+  signalGate: Promise<void> | null = null;
 
   reset(): void {
     this.enabled = true;
@@ -32,6 +34,7 @@ export class FakeTemporalGateway extends TemporalGateway {
     this.cancels = [];
     this.health = null;
     this.onStart = null;
+    this.signalGate = null;
   }
 
   async startExecution(snapshot: ExecutionSnapshot): Promise<{ temporalWorkflowId: string }> {
@@ -41,6 +44,7 @@ export class FakeTemporalGateway extends TemporalGateway {
     return { temporalWorkflowId: temporalWorkflowIdFor(snapshot.executionId) };
   }
   async signalApprovalDecision(executionId: string, signal: ApprovalDecisionSignal): Promise<void> {
+    if (this.signalGate) await this.signalGate;
     if (this.failSignal) throw this.failSignal;
     this.signals.push({ executionId, signal });
   }

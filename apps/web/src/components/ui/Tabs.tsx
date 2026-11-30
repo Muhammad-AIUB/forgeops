@@ -24,7 +24,7 @@ export function Tabs({ tabs, value, onChange, label, className, idPrefix }: Tabs
 
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     const index = tabs.findIndex((t) => t.id === value);
-    let next = index;
+    let next: number;
     if (e.key === 'ArrowRight') next = (index + 1) % tabs.length;
     else if (e.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
     else if (e.key === 'Home') next = 0;

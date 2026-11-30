@@ -20,26 +20,30 @@ Legend: ✅ implemented, tested and integrated in the local stack · 🟡 partia
 | 06 | Workflow builder | ✅ | ✅ | ✅ | ✅ | Sequential only; save and publish send the draft id + revision; 409 conflicts keep local edits with reload / re-apply recovery |
 | 07 | Activity Registry | ✅ | ✅ | ✅ | ✅ | 6 credential-free activities; `http.check-url` intentionally unavailable |
 | 08 | Temporal execution engine | ✅ | — | ✅ | ✅ | Generic interpreter, signed dispatch, retries, timeouts, cancel, replay test |
-| 09 | Approval center | ✅ | ✅ | ✅ | ✅ | Self-approval blocked; single decision; signal verified against the committed record |
+| 09 | Approval center | ✅ | ✅ | ✅ | ✅ | Self-approval blocked; single decision in one transaction; signal sent after commit and redelivered; timeout race settled by the record |
 | 10 | Execution monitor | ✅ | ✅ | ✅ | ✅ | 3 s polling while active; incremental logs; "run again" = new execution |
 | 11 | Audit & history | ✅ | ✅ | ✅ | ✅ | Append-only (no API + DB trigger); sensitive keys redacted |
 | 12 | Notifications | ✅ | ✅ | ✅ | ✅ | In-app only; deduplicated per event |
 | 13 | Settings & system health | ✅ | ✅ | ✅ | ✅ | Real checks for DB, Temporal, Control Plane Worker pollers, Worker Runtime, registry |
 
-## Test results (last full run, 2026-11-30, after draft revisions; local — not yet run in GitHub Actions)
+## Test results (local — not yet run in GitHub Actions)
+
+All rows were re-run on 2026-11-30 after the approval decision atomicity change (L4), except the builds row's bundle note, which is unchanged. After the approval response latency change (L4.1) the `apps/api` suite, typecheck, lint, full-stack smoke and Playwright were re-run again (results below); `contracts`, `worker-runtime` and `web` unit suites were not changed and not re-run.
 
 | Suite | Result |
 |---|---|
 | `packages/contracts` unit | 20 / 20 passed |
-| `apps/api` unit | 77 / 77 passed (8 files) |
-| `apps/api` integration (Testcontainers PostgreSQL 16, local Temporal test server) | 204 / 204 passed (15 files), 0 skipped |
+| `apps/api` unit + integration (Testcontainers PostgreSQL 16, local Temporal test server; one `vitest run`) | 310 / 310 passed (24 files), 0 skipped (L4.1: 9 new approval delivery tests) |
 | `apps/worker-runtime` | 25 / 25 passed |
 | `apps/web` (Vitest + Testing Library) | 60 / 60 passed |
 | Full-stack smoke (`scripts/e2e-smoke.mjs`, real API + Temporal + workers + PostgreSQL) | 35 / 35 checks passed |
-| Playwright browser E2E (`npm run e2e -w @forgeops/web -- --forbid-only`, Chromium, real stack) | 13 / 13 passed — the brief's 14 journeys + rejection + logout + two-user draft conflict |
-| Typecheck (`tsc --noEmit`, incl. `typecheck:e2e`) | api, worker-runtime, web, contracts clean |
+| Playwright browser E2E (`--forbid-only`, Chromium, real stack) | 13 / 13 passed — the brief's 14 journeys + rejection + logout + two-user draft conflict |
+| L4 live checks (real stack; one extra API instance with a 60 s approval timeout, one whose Temporal address is unreachable) | 22 / 22 passed: decision persisted with 200 while the API cannot reach Temporal, Control Plane Worker redelivered it (~25 s) and the execution completed; duplicate 409; timeout-first, decision-just-before-timeout with a lost signal (interpreter followed the record), and three deadline races — execution, approval and audit always agreed; no undelivered decision left. UI checked in the browser through the unreachable-Temporal API: approve shows Approved, execution completed after redelivery |
+| L4.1 live checks (real stack; extra API instance whose Temporal address is unreachable) | Approve / reject response with Temporal unreachable: before 5078–5358 ms (median 5250, n = 6), after 33–159 ms (median 49, n = 6); with Temporal reachable: before 67–94 ms (median 78), after 31–59 ms (median 49). All 12 executions of the "after" run reached the expected COMPLETED / FAILED; duplicate decisions answered 409. Crash checks: (A) outage API killed right after 3 commits → worker delivered all 3, executions COMPLETED; (B) Control Plane Worker stopped while 3 decisions committed → rows stayed undelivered (attempts 1) for 40 s, delivered after the worker restarted, executions COMPLETED; (C) two Control Plane Workers running → 4 decisions each claimed by exactly one worker (attempts 2 = API claim + one worker claim), executions COMPLETED. No undelivered decision left |
+| Typecheck (`tsc --noEmit`, incl. `typecheck:e2e`) | api, worker-runtime, web, contracts clean (`npm run typecheck`, `typecheck:e2e`; re-run after L4.2) |
+| Lint (ESLint 10, L4.2) | `npm run lint` exit 0: 211 files inspected (contracts 8, api 115, web 78, worker-runtime 6, root scripts + config 4), 0 errors, 0 warnings. Gate verified: deliberate violations in disposable files → exit 1, both reported; workspace without a `lint` script → exit 1; ignored/empty target → exit 2. Before L4.2 `npm run lint` linted nothing (see below) |
 | Builds | all workspaces build; web bundle warning (640 kB single chunk) |
-| Migration tests | fresh database (idempotent, columns match the module schemas, revision ≥ 1 enforced) and upgrade of a pre-0002 database holding drafts and published versions (all get revision 1) |
+| Migration tests | fresh database (idempotent, columns match the module schemas, revision ≥ 1 enforced), upgrade of a pre-0002 database holding drafts and published versions (all get revision 1), and (L4) upgrade of a pre-0003 database holding approvals in every status (earlier decisions marked delivered, decider check enforced) |
 
 Full-stack smoke and Playwright ran in a local replica of the CI `full-stack` job (throwaway PostgreSQL, fresh migrations, in-memory Temporal).
 
@@ -54,15 +58,40 @@ Full-stack smoke and Playwright ran in a local replica of the CI `full-stack` jo
 
 Browser walkthrough (built-in browser): login, dashboard, executions list, execution detail, builder (approval lock, live validation, discard dialog), approvals on a mobile viewport. No console errors besides the expected pre-login 401.
 
+## Approval decision atomicity (security review L4, 2026-11-30)
+
+Before: the decision transaction locked the approval row, then `applyApprovalDecision` opened a **second** transaction on another pooled connection that locked the execution row and **signalled Temporal before the decision committed**. Failure modes: (1) signal sent, then the decision commit failed → the interpreter waited on a decision that did not exist and failed the execution as UNVERIFIED; (2) Temporal unreachable → the decision was refused (503) instead of recorded; (3) a slow signal could arrive after the approval timer fired → the approval stayed APPROVED (audited, requester notified) while the execution was TIMED_OUT; (4) two connections per decision under pool pressure.
+
+Now (`approvals.service.ts`, `execution.service.ts`, `interpreter.workflow.ts`, migration `0003_approval_decision_signal_outbox`):
+- **One authoritative transaction on one connection:** lock approval row → checks (initiator, PENDING, expiry) → `ExecutionService.assertAwaitingApproval(tx, …)` locks the execution row in the same transaction → conditional write (`WHERE status = 'PENDING'`) → audit event → notification → `signal_delivered_at = NULL` → commit. Lock order is always approval → execution; nothing takes them the other way round.
+- **Signal after commit, at least once:** `ExecutionService.deliverApprovalDecision` (still the only Temporal caller, ADR-007 F1) signals only if the execution still waits for that approval, otherwise reports `not_waiting`. Outcome and attempt count are recorded on the approval row. A failed signal never fails the request (200 with the decision).
+- **Redelivery:** `ApprovalsService.redeliverPendingDecisions` runs every 15 s in the Control Plane Worker (`approval-signal-redelivery.ts`): undelivered decisions older than 10 s, back-off after a failure (10 s at L4; exponential since L4.1, see below), 50 per run. Duplicate signals are harmless (one decision per step; verified against the record, M3).
+- **Timeout race:** `expireApproval` now returns the final status. If a human decision committed first, the interpreter follows that decision (verified as before) instead of timing out (`patched('approval-timeout-honours-committed-decision')`). Histories recorded earlier replay unchanged (fixture `test/orchestration/fixtures/interpreter-approval-timeout-pre-l4.history.json`).
+- **Schema (0003):** `approval_requests.signal_delivered_at`, `signal_attempts`, `signal_last_attempt_at`; partial index for the redelivery scan; `CHECK` that APPROVED/REJECTED rows name a decider. Backfill marks earlier decisions delivered (they were signalled before their commit). Historical migrations unchanged.
+- **Tests (real PostgreSQL, row locks held by a separate connection to force contention):** concurrent approvals, approve vs reject, same-user duplicates and retries, rollback on injected audit / notification / decision-row failures (DB triggers), cancel vs decision on the execution row, Temporal failure + redelivery, "not needed" redelivery, timeout-first, decision-first and a true timeout race. Interpreter: committed-first approval/rejection, unverifiable committed-first record, cancelled approval at timeout, replay of pre- and post-patch histories.
+- API behaviour change: a decision is no longer refused with 503 when Temporal is down. Details: `docs/API_DESIGN.md` §5 "Approval decisions".
+
+## Approval response latency (L4.1, 2026-11-30)
+
+Root cause: after the L4 commit, `ApprovalsService.decide` **awaited** the first signal attempt before answering. With Temporal unreachable, the Temporal client retries its connection until `connectTimeout` (5 s) expires, so every approve / reject took about 5 s although the decision was already committed.
+
+Now (`approvals.service.ts`, `temporal-client.gateway.ts`; no migration, the 0003 columns are reused):
+- **Response after commit:** `decide` commits, starts the post-commit attempt in the background and returns the decided `ApprovalDto`. The attempt is tracked (`inFlightDeliveries`), never rejects, is drained for up to 10 s on API shutdown (`beforeApplicationShutdown`) and is awaited by tests (`settleSignalDeliveries`). It is only a latency optimisation: delivery reliability still rests on `signal_delivered_at IS NULL` and the Control Plane Worker's redelivery scan.
+- **Claim, then deliver:** the attempt counter and `signal_last_attempt_at` are written when an attempt is **claimed**, before Temporal is called. The API claims only a never-attempted row. The worker scan claims due rows in one `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)`, so concurrent scans (a second worker, or the API) never claim the same row at once and never block on each other. `signal_delivered_at` is written only after Execution confirmed the signal or reported it not needed, and only while still NULL.
+- **Backoff:** a claimed row is due again after 10 s · 2^(attempts − 1), capped at 5 min (`REDELIVERY_DEFAULTS.maxRetryDelayMs`). Previously a flat 10 s. Scan interval (15 s), minimum age (10 s) and batch size (50) are unchanged; the scan uses the existing partial index `approval_requests_signal_pending_idx`.
+- **Signal deadline:** the signal RPC now has a 5 s deadline (`SIGNAL_DEADLINE_MS`), so one attempt (connect ≤ 5 s + signal ≤ 5 s) stays inside the first 10 s backoff and attempts on one decision do not overlap.
+- **Delivery semantics:** at-least-once, not exactly-once. A crash between the signal and the marker update sends the same committed decision again; the interpreter keeps one decision per step and verifies it against the record (M3), so the duplicate changes nothing. A crash after a claim but before the signal delays the row by its backoff; it is never lost. The approval timer's record check (L4) still decides if no signal arrives at all.
+- **Tests (real PostgreSQL):** response returns while the signal is still in flight (gated fake Temporal; would hang otherwise) and the claimed row is left alone by an immediate scan; prompt response with Temporal down; post-commit claim never made (API "crash", injected by trigger) → delivered by the scan; claimer crash before signalling → delayed by backoff, then delivered; crash between signal and marker → exactly one identical duplicate, marker never overwritten; three concurrent scans over five decisions → each signalled once; a row locked by another claimer is skipped without blocking (SKIP LOCKED); exponential backoff and 5-min cap; decision committed just before the timeout stays authoritative while undelivered. Existing approval tests now synchronise on `settleSignalDeliveries()` instead of assuming the signal was sent before the response; no assertion was removed.
+- **Measured (same controlled outage, see test results):** approve / reject with Temporal unreachable 5250 ms → 49 ms median.
+
 ## Security review (2026-11-30)
 
-No critical or high findings. Fixed: M1 (spoofed X-Forwarded-For; `TRUST_PROXY` now defaults to false), M2 (per-IP and per-account login buckets), M3 (interpreter verifies the committed approval record before releasing a gated step), L1 (DB query params removed from error logs), L2 (production requires `COOKIE_SECURE=true`), L3 (security headers on API responses), L4 partly (pool connection timeout), L5 (capped Worker Runtime response reads), INFO (runtime may report only activity-level failure categories; no build source maps).
+No critical or high findings. Fixed: M1 (spoofed X-Forwarded-For; `TRUST_PROXY` now defaults to false), M2 (per-IP and per-account login buckets), M3 (interpreter verifies the committed approval record before releasing a gated step), L1 (DB query params removed from error logs), L2 (production requires `COOKIE_SECURE=true`), L3 (security headers on API responses), L4 (pool connection timeout; approval decisions now use one transaction and a redelivered post-commit signal, see above), L5 (capped Worker Runtime response reads), INFO (runtime may report only activity-level failure categories; no build source maps).
 
 Open — needs an owner decision (architecture):
 - **M4 — Worker Runtime isolation is not enforced locally.** It runs as the same OS user, can read `.secrets/control-plane-ed25519.pem` and `apps/api/.env`, and can reach PostgreSQL and Temporal on loopback. ADR-021's containment claim holds only with process/user/network isolation (separate OS user or container, no access to control-plane secrets, no route to 5432/7233).
 
 Open — low priority:
-- L4: approval decision still uses two pooled connections (pass the transaction into `applyApprovalDecision`).
 - L6: CSRF token not rotated at login/logout and not bound to the session (mitigated by SameSite=Strict).
 - Failed-login audit rows can grow the append-only table; consider aggregation.
 - `POST /auth/password` has no dedicated rate limit (bounded by Argon2 cost).
@@ -74,6 +103,12 @@ Open — low priority:
 - Provisional local-development defaults for the ADR-021 open points and the approval timeout (plan §9).
 - Commit and push at the end of each phase.
 
+## Lint quality gate (L4.2, 2026-11-30)
+
+Before: the root `lint` script was `npm run lint --workspaces --if-present`, no workspace defined `lint`, and ESLint was not installed, so the command did nothing and exited 0; CI did not call it either.
+
+Now: ESLint 10 flat config (`eslint.config.mjs`; `recommended` + typescript-eslint `recommended`, React hook rules for the web app, per-environment globals, not type-aware), a `lint` script in every workspace (`eslint . --max-warnings 0`), root `npm run lint` = all workspaces (no `--if-present`) then `lint:root`, and a separate `lint` job in `.github/workflows/ci.yml`. Dev dependencies (root, exact versions): `eslint`, `@eslint/js`, `typescript-eslint`, `globals`, `eslint-plugin-react-hooks`. Five genuine findings fixed without behaviour change: two useless initial assignments (`Tabs.tsx`, `lib/api.ts`), an unused import (`TeamPage.tsx`), an unused test constant (`WorkflowBuilderPage.test.tsx`), an unnecessary regex escape (`contracts/src/api.ts`, same matches). Reasons added to four existing `exhaustive-deps` disable comments. Details: `docs/CI.md` "Lint". The `lint` job has not yet run on a GitHub-hosted runner.
+
 ## Known issues and technical debt
 
 - The builder seeds its state once from the cached workflow; if the cache is stale when it opens, the first save is a (safe) 409 instead of showing the newer draft up front. Edits typed while "Load latest draft" is in flight are replaced by the loaded draft.
@@ -84,6 +119,13 @@ Open — low priority:
 - Worker Runtime replay cache is in memory; dispatch keys are local-development keys (ADR-021 open points 1–2).
 - PENDING approvals past `expiresAt` show as EXPIRED in reads before the interpreter expires them.
 - Audit `action` filter is exact match only.
+- Lint is syntax-level only (not type-aware): rules such as `no-floating-promises` are not enforced. `eslint-plugin-react-hooks` 7 brings Babel into the dev dependencies (React Compiler analysis); only its two classic hook rules are enabled.
+- Approval signal redelivery runs only inside the Control Plane Worker process. If that process is down, signals wait (the approval timer's record check still applies the decision, at the latest when the approval times out). Redelivery has no attempt limit or alert; `signal_attempts` and `signal_last_attempt_at` are visible only in the database (no metric, health check or dashboard yet).
+- A decision whose execution is still marked WAITING_FOR_APPROVAL but whose Temporal workflow no longer exists (for example after the in-memory dev server restarted) fails every attempt with `EXECUTION_NOT_ACTIVE` and is retried every 5 min indefinitely; nothing marks it as given up.
+- When Temporal is down or slow, an execution resumes up to roughly 10 s (minimum age) + 15 s (scan interval) after Temporal is back, longer once the backoff has grown (up to 5 min between attempts). The approve / reject response itself no longer waits (L4.1).
+- After an approve / reject 200 the execution may still show WAITING_FOR_APPROVAL for a moment; clients must not read the 200 as "execution resumed".
+- A client that retries a decision after its own timeout gets 409 `APPROVAL_ALREADY_DECIDED` (with `details.status`), not a replayed 200.
+- The approval expiry check in the API uses the API server clock, while the interpreter's timer uses Temporal time; the approval record settles which one won, so clock skew changes who wins near the deadline, not consistency.
 
 ## Unresolved architecture decisions (owner)
 
@@ -96,4 +138,4 @@ Open — low priority:
 
 1. Owner decision on M4 (Worker Runtime isolation).
 2. Route-level code splitting.
-3. Remaining low security items (L4, L6).
+3. Remaining low security item L6.
