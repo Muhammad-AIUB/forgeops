@@ -94,10 +94,23 @@ async function main() {
       { id: 'deploy', name: 'Deploy (simulated)', activityType: 'release.simulated-deploy', activityVersion: 1, inputs: { environment: 'staging', version: `v0.0.${run.length}` } },
     ],
   };
-  const draft = await owner.req('PUT', `/workflows/${wf.body.id}/draft`, { definition });
-  check(draft.status === 200, 'save draft');
-  check((await operator.req('PUT', `/workflows/${wf.body.id}/draft`, { definition })).status === 403, 'operator cannot edit workflows (403)');
-  const published = await owner.req('POST', `/workflows/${wf.body.id}/versions`, { draftId: draft.body.id, changeNote: 'e2e' });
+  // Draft revisions (optimistic concurrency): every save and publish names the draft revision it saw.
+  const loaded = { draftId: wf.body.draft.id, expectedRevision: wf.body.draft.revision };
+  const draft = await owner.req('PUT', `/workflows/${wf.body.id}/draft`, { definition, ...loaded });
+  check(draft.status === 200 && draft.body.revision === loaded.expectedRevision + 1, 'save draft (revision incremented)');
+  const staleSave = await owner.req('PUT', `/workflows/${wf.body.id}/draft`, { definition: { steps: [] }, ...loaded });
+  check(
+    staleSave.status === 409 && staleSave.body.code === 'DRAFT_REVISION_CONFLICT' && staleSave.body.details?.currentRevision === draft.body.revision,
+    'stale draft save rejected (409 DRAFT_REVISION_CONFLICT), nothing overwritten',
+  );
+  check((await operator.req('PUT', `/workflows/${wf.body.id}/draft`, { definition, ...loaded })).status === 403, 'operator cannot edit workflows (403)');
+  const stalePublish = await owner.req('POST', `/workflows/${wf.body.id}/versions`, { draftId: loaded.draftId, expectedRevision: loaded.expectedRevision });
+  check(stalePublish.status === 409 && stalePublish.body.code === 'DRAFT_REVISION_CONFLICT', 'stale publish rejected (409 DRAFT_REVISION_CONFLICT)');
+  const published = await owner.req('POST', `/workflows/${wf.body.id}/versions`, {
+    draftId: draft.body.id,
+    expectedRevision: draft.body.revision,
+    changeNote: 'e2e',
+  });
   check(published.status === 201 && published.body.versionNumber === 1, 'publish version 1 (server-assigned)');
 
   // Run 1: Operator starts; approval required; Operator cannot approve; second Owner approves.
@@ -140,8 +153,10 @@ async function main() {
   check(cancelled.status === 'CANCELLED', `cancelled execution ends CANCELLED (was ${cancelled.status})`);
 
   // Version pinning: publish v2, old executions stay on v1.
-  const d2 = await owner.req('PUT', `/workflows/${wf.body.id}/draft`, { definition: { steps: definition.steps.slice(0, 2) } });
-  const v2 = await owner.req('POST', `/workflows/${wf.body.id}/versions`, { draftId: d2.body.id });
+  // After a publish there is no draft: the next save creates one at revision 1.
+  const d2 = await owner.req('PUT', `/workflows/${wf.body.id}/draft`, { definition: { steps: definition.steps.slice(0, 2) }, draftId: null, expectedRevision: null });
+  check(d2.status === 200 && d2.body.revision === 1, 'new draft after publish starts at revision 1');
+  const v2 = await owner.req('POST', `/workflows/${wf.body.id}/versions`, { draftId: d2.body.id, expectedRevision: d2.body.revision });
   check(v2.status === 201 && v2.body.versionNumber === 2, 'publish version 2');
   const old = (await owner.req('GET', `/executions/${execId}`)).body;
   check(old.versionNumber === 1 && old.steps.length === 3, 'earlier execution stays pinned to version 1');

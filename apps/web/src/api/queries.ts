@@ -31,6 +31,8 @@ import {
   type WorkflowDetailDto,
   type WorkflowSummaryDto,
   type WorkflowVersionDto,
+  type SaveDraftRequest,
+  type DiscardDraftQuery,
 } from '@forgeops/contracts';
 import { api, itemsOf, newIdempotencyKey } from '../lib/api';
 
@@ -207,18 +209,37 @@ export function useDuplicateWorkflow(id: string) {
   });
 }
 
+/**
+ * Saves the draft with optimistic concurrency: the body names the draft id and revision the builder last
+ * received from the server (both null for a first draft). A stale body fails with 409
+ * DRAFT_REVISION_CONFLICT; mutations are never retried automatically.
+ */
 export function useSaveDraft(id: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (definition: WorkflowDefinition) => api.put<WorkflowVersionDto>(`/workflows/${id}/draft`, { definition }),
+    mutationFn: (body: SaveDraftRequest) => api.put<WorkflowVersionDto>(`/workflows/${id}/draft`, body),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.workflow(id) }),
   });
 }
 
+/**
+ * Loads the latest server state of a workflow on demand (draft conflict recovery). Fetches directly and
+ * only writes the cache on success, so a failed reload never replaces the page (and the builder's
+ * unsaved content) with an error state.
+ */
+export function useReloadWorkflow(id: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.get<WorkflowDetailDto>(`/workflows/${id}`),
+    onSuccess: (detail) => qc.setQueryData(keys.workflow(id), detail),
+  });
+}
+
+/** Discards only the named draft revision; a newer revision saved by someone else is a 409. */
 export function useDiscardDraft(id: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => api.delete<void>(`/workflows/${id}/draft`),
+    mutationFn: (expected: DiscardDraftQuery) => api.delete<void>(`/workflows/${id}/draft`, { query: { ...expected } }),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.workflow(id) }),
   });
 }

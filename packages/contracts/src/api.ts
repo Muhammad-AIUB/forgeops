@@ -202,6 +202,11 @@ export interface WorkflowVersionDto {
   status: WorkflowVersionStatus;
   /** Assigned by the server on publish (ADR-005); null for drafts. */
   versionNumber: number | null;
+  /**
+   * Optimistic-concurrency revision of the draft (starts at 1; every successful save adds 1). A published
+   * version keeps the revision it was published at. Clients send it back as `expectedRevision`.
+   */
+  revision: number;
   definition: WorkflowDefinition;
   registryVersion: string | null;
   createdAt: string;
@@ -234,17 +239,67 @@ export const updateWorkflowRequestSchema = z
   .strict();
 export type UpdateWorkflowRequest = z.infer<typeof updateWorkflowRequestSchema>;
 
-export const saveDraftRequestSchema = z.object({ definition: workflowDefinitionSchema }).strict();
+// ---------- Draft revisions (optimistic concurrency) ----------
+/** Draft revisions start at 1 and grow by 1 on every successful save. */
+export const draftRevisionSchema = z.number().int().min(1).max(2_147_483_647);
+
+/** Stable error code for a stale draft save or publish (HTTP 409). */
+export const DRAFT_REVISION_CONFLICT = 'DRAFT_REVISION_CONFLICT';
+
+/**
+ * `details` of a 409 DRAFT_REVISION_CONFLICT. `current*` describe the draft on the server right now
+ * (both null when the workflow has no draft, e.g. it was published or discarded meanwhile).
+ */
+export const draftRevisionConflictDetailsSchema = z
+  .object({
+    expectedDraftId: uuid.nullable(),
+    expectedRevision: draftRevisionSchema.nullable(),
+    currentDraftId: uuid.nullable(),
+    currentRevision: draftRevisionSchema.nullable(),
+  })
+  .strict();
+export type DraftRevisionConflictDetails = z.infer<typeof draftRevisionConflictDetailsSchema>;
+
+/**
+ * Save the draft. The client names the draft and revision it edited (from the last server response):
+ * - `draftId` + `expectedRevision`: update that draft only if it is still at that revision;
+ * - both null: the client saw no draft; create one (revision 1) only if none exists.
+ * Anything else is rejected with 409 DRAFT_REVISION_CONFLICT and nothing is written.
+ */
+export const saveDraftRequestSchema = z
+  .object({
+    definition: workflowDefinitionSchema,
+    draftId: uuid.nullable(),
+    expectedRevision: draftRevisionSchema.nullable(),
+  })
+  .strict()
+  .refine((b) => (b.draftId === null) === (b.expectedRevision === null), {
+    message: 'draftId and expectedRevision must both be set or both be null',
+    path: ['expectedRevision'],
+  });
 export type SaveDraftRequest = z.infer<typeof saveDraftRequestSchema>;
 
 export const publishVersionRequestSchema = z
   .object({
-    /** Optimistic concurrency: the draft id the user reviewed. */
+    /** Optimistic concurrency: the draft id and revision the user reviewed. */
     draftId: uuid,
+    expectedRevision: draftRevisionSchema,
     changeNote: z.string().trim().max(500).optional(),
   })
   .strict();
 export type PublishVersionRequest = z.infer<typeof publishVersionRequestSchema>;
+
+/**
+ * Query of `DELETE /workflows/:id/draft`: the draft id and revision the client is discarding. A newer
+ * revision (someone else saved meanwhile) is not deleted: 409 DRAFT_REVISION_CONFLICT.
+ */
+export const discardDraftQuerySchema = z
+  .object({
+    draftId: uuid,
+    expectedRevision: z.coerce.number().pipe(draftRevisionSchema),
+  })
+  .strict();
+export type DiscardDraftQuery = z.infer<typeof discardDraftQuerySchema>;
 
 export const duplicateWorkflowRequestSchema = z.object({ name: z.string().trim().min(1).max(120) }).strict();
 

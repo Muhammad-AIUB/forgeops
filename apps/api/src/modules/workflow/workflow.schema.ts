@@ -36,6 +36,12 @@ export const workflowVersions = pgTable(
       .references(() => workflows.id, { onDelete: 'restrict' }),
     status: text('status', { enum: ['DRAFT', 'PUBLISHED'] }).notNull(),
     versionNumber: integer('version_number'),
+    /**
+     * Optimistic-concurrency revision: 1 for a new draft, +1 on every successful save. Saves and publish
+     * are conditional on the revision the client last saw (`WHERE revision = expected`), so a stale writer
+     * can never overwrite or publish newer content. Frozen once the row is PUBLISHED.
+     */
+    revision: integer('revision').notNull().default(1),
     definition: jsonb('definition').$type<WorkflowDefinition>().notNull(),
     /** Activity Registry version the definition was validated against at publish time. */
     registryVersion: text('registry_version'),
@@ -49,6 +55,7 @@ export const workflowVersions = pgTable(
   (t) => [
     uniqueIndex('workflow_versions_number_uq').on(t.workflowId, t.versionNumber),
     uniqueIndex('workflow_versions_one_draft_uq').on(t.workflowId).where(sql`${t.status} = 'DRAFT'`),
+    check('workflow_versions_revision_check', sql`${t.revision} >= 1`),
     check(
       'workflow_versions_status_number_check',
       sql`(${t.status} = 'DRAFT' and ${t.versionNumber} is null) or (${t.status} = 'PUBLISHED' and ${t.versionNumber} is not null and ${t.publishedAt} is not null)`,

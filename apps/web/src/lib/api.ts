@@ -42,6 +42,8 @@ const CODE_MESSAGES: Record<string, string> = {
   EXECUTION_NOT_WAITING_FOR_APPROVAL: 'The execution is no longer waiting for this approval.',
   NO_DRAFT: 'There is no saved draft to publish. Save the draft and try again.',
   DRAFT_CHANGED: 'The draft changed since you loaded it. Reload the builder and review the latest draft before publishing.',
+  DRAFT_REVISION_CONFLICT:
+    'Someone else changed this draft after you loaded it. Nothing was overwritten. Load the latest draft and re-apply your changes.',
 };
 
 /** Human-readable message for any thrown value; never includes request payloads. */

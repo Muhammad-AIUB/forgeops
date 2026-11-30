@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useBlocker, useNavigate, useParams } from 'react-router';
-import { ArrowDown, ArrowUp, Braces, CircleAlert, CircleCheck, Plus, Rocket, Save, ServerCog, Trash2, Undo2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Braces, CircleAlert, CircleCheck, GitMerge, Plus, RefreshCw, Rocket, Save, ServerCog, Trash2, Undo2 } from 'lucide-react';
 import {
+  DRAFT_REVISION_CONFLICT,
+  draftRevisionConflictDetailsSchema,
   validateWorkflowDefinition,
   type ActivityDto,
   type DefinitionIssue,
   type DefinitionValidationDto,
+  type DraftRevisionConflictDetails,
+  type WorkflowDefinition,
   type WorkflowDetailDto,
 } from '@forgeops/contracts';
-import { useActivities, useDiscardDraft, usePublishDraft, useSaveDraft, useValidateDraft, useWorkflow } from '../../../api/queries';
+import { useActivities, useDiscardDraft, usePublishDraft, useReloadWorkflow, useSaveDraft, useValidateDraft, useWorkflow } from '../../../api/queries';
 import { usePageMeta } from '../../../app/page-meta';
 import { errorMessage, isApiError } from '../../../lib/api';
 import { cn, formatRelative } from '../../../lib/format';
@@ -19,7 +23,7 @@ import { Field, Textarea } from '../../../components/ui/Form';
 import { JsonViewer } from '../../../components/ui/JsonViewer';
 import { PageHeader } from '../../../components/ui/PageHeader';
 import { Panel } from '../../../components/ui/Panel';
-import { EmptyState, ErrorState, InlineError, LoadingBlock } from '../../../components/ui/States';
+import { Callout, EmptyState, ErrorState, InlineError, LoadingBlock } from '../../../components/ui/States';
 import { useToast } from '../../../components/ui/Toast';
 import { ApprovalRequiredBadge, SimulatedBadge } from '../../../components/domain/status';
 import { ActivityPickerDialog } from './ActivityPickerDialog';
@@ -38,6 +42,24 @@ import {
   type BuilderStep,
 } from './builder-model';
 
+/** The 409 DRAFT_REVISION_CONFLICT details, or null when the error is something else. */
+function draftConflictFrom(error: unknown): { details: DraftRevisionConflictDetails | null } | null {
+  if (!isApiError(error) || error.status !== 409 || error.code !== DRAFT_REVISION_CONFLICT) return null;
+  const parsed = draftRevisionConflictDetailsSchema.safeParse(error.details);
+  return { details: parsed.success ? parsed.data : null };
+}
+
+/** The draft identity the server last confirmed: sent back on every save and publish. */
+interface ServerDraft {
+  id: string;
+  revision: number;
+}
+
+interface DraftConflict {
+  action: 'save' | 'publish' | 'discard';
+  details: DraftRevisionConflictDetails | null;
+}
+
 function issuesFromError(error: unknown): DefinitionIssue[] | null {
   if (!isApiError(error)) return null;
   const details = error.details as { issues?: unknown } | undefined;
@@ -53,8 +75,12 @@ export function WorkflowBuilderPage() {
     { label: workflow.data?.name ?? 'Workflow', to: `/workflows/${workflowId}` },
   ]);
 
-  if (workflow.isPending || activities.isPending) return <LoadingBlock label="Loading builder" />;
-  if (workflow.isError || activities.isError) {
+  // The builder holds unsaved local work, so once it has data it is never unmounted by a later failed
+  // background refetch (window focus, invalidation after save) or a later archive: those show a banner.
+  const shownFor = useRef<string | null>(null);
+
+  if (!workflow.data || !activities.data) {
+    if (workflow.isPending || activities.isPending) return <LoadingBlock label="Loading builder" />;
     const error = workflow.error ?? activities.error;
     return (
       <div className="rounded-md border border-border bg-surface">
@@ -68,21 +94,41 @@ export function WorkflowBuilderPage() {
       </div>
     );
   }
-  if (workflow.data.archived) {
+  if (workflow.data.archived && shownFor.current !== workflow.data.id) {
     return (
       <div className="rounded-md border border-border bg-surface">
         <EmptyState title="This workflow is archived" description="Archived workflows cannot be edited. Duplicate it to start a new workflow." />
       </div>
     );
   }
-  return <Builder workflow={workflow.data} catalog={activities.data.items} />;
+  shownFor.current = workflow.data.id;
+  return (
+    <>
+      {workflow.isError || workflow.data.archived ? (
+        <div role="alert" className="mb-4">
+          <Callout tone="warning" icon={<CircleAlert size={15} />} title={workflow.data.archived ? 'This workflow was archived' : 'Could not refresh this workflow'}>
+            {workflow.data.archived
+              ? 'Someone archived it while you were editing, so changes can no longer be saved. Your content stays here; copy it from the JSON preview if you need it.'
+              : 'Your unsaved changes are kept in the builder. Saving and publishing still check that you are working on the latest draft.'}
+          </Callout>
+        </div>
+      ) : null}
+      {/* Keyed by workflow: navigating to another workflow's builder starts fresh instead of carrying state over. */}
+      <Builder key={workflow.data.id} workflow={workflow.data} catalog={activities.data.items} />
+    </>
+  );
 }
 
 function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: ActivityDto[] }) {
   const initialDef = workflow.draft?.definition ?? workflow.latestPublished?.definition ?? { steps: [] };
   const [steps, setSteps] = useState<BuilderStep[]>(() => fromDefinition(initialDef));
   const [baseline, setBaseline] = useState(() => serialize(fromDefinition(initialDef)));
-  const [draftId, setDraftId] = useState<string | null>(workflow.draft?.id ?? null);
+  // Updated only from successful server responses (load, save, reload); never guessed locally.
+  const [serverDraft, setServerDraft] = useState<ServerDraft | null>(workflow.draft ? { id: workflow.draft.id, revision: workflow.draft.revision } : null);
+  const draftId = serverDraft?.id ?? null;
+  const [conflict, setConflict] = useState<DraftConflict | null>(null);
+  // The user's own content kept after loading the latest draft, so it can be re-applied or copied.
+  const [recovered, setRecovered] = useState<WorkflowDefinition | null>(null);
   const [draftSavedAt, setDraftSavedAt] = useState<string | null>(workflow.draft?.createdAt ?? null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -99,6 +145,7 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
   const discard = useDiscardDraft(workflow.id);
   const validate = useValidateDraft(workflow.id);
   const publish = usePublishDraft(workflow.id);
+  const reload = useReloadWorkflow(workflow.id);
   const toast = useToast();
   const navigate = useNavigate();
 
@@ -118,15 +165,16 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
   }, [selectedKey, steps]);
 
   // Unsaved-changes guard: in-app navigation and tab close/reload.
-  const blocker = useBlocker(({ currentLocation, nextLocation }) => dirty && currentLocation.pathname !== nextLocation.pathname);
+  const unsavedWork = dirty || recovered !== null;
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => unsavedWork && currentLocation.pathname !== nextLocation.pathname);
   useEffect(() => {
-    if (!dirty) return;
+    if (!unsavedWork) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [dirty]);
+  }, [unsavedWork]);
 
   function addActivity(activity: ActivityDto) {
     const step = createStep(activity, steps);
@@ -172,21 +220,67 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
   }
 
   function onSave() {
-    if (save.isPending) return;
+    if (save.isPending || conflict) return;
     setServerIssues(null);
     const snapshot = current;
-    save.mutate(definition, {
-      onSuccess: (version) => {
-        setBaseline(snapshot);
-        setDraftId(version.id);
-        setDraftSavedAt(version.createdAt);
-        toast.success('Draft saved.');
+    save.mutate(
+      { definition, draftId: serverDraft?.id ?? null, expectedRevision: serverDraft?.revision ?? null },
+      {
+        onSuccess: (version) => {
+          setBaseline(snapshot);
+          setServerDraft({ id: version.id, revision: version.revision });
+          setDraftSavedAt(version.createdAt);
+          toast.success('Draft saved.');
+        },
+        onError: (e) => {
+          const stale = draftConflictFrom(e);
+          if (stale) {
+            // Keep everything the user typed; never retry or overwrite automatically.
+            setConflict({ action: 'save', details: stale.details });
+            toast.error('Draft not saved: someone else changed this draft.');
+            return;
+          }
+          setServerIssues(issuesFromError(e));
+          toast.error(`Draft not saved: ${errorMessage(e)}`);
+        },
       },
-      onError: (e) => {
-        setServerIssues(issuesFromError(e));
-        toast.error(`Draft not saved: ${errorMessage(e)}`);
+    );
+  }
+
+  /**
+   * Conflict recovery: loads the latest server state into the builder. The user's current content is kept
+   * as `recovered` so it can be re-applied on top of the latest revision (and saved explicitly) or copied.
+   */
+  function onLoadLatest() {
+    if (reload.isPending) return;
+    const mine = definition;
+    const hadChanges = dirty || conflict !== null;
+    reload.mutate(undefined, {
+      onSuccess: (latest) => {
+        const latestDef = latest.draft?.definition ?? latest.latestPublished?.definition ?? { steps: [] };
+        const next = fromDefinition(latestDef);
+        setSteps(next);
+        setBaseline(serialize(next));
+        setSelectedKey(next[0]?.key ?? null);
+        setServerDraft(latest.draft ? { id: latest.draft.id, revision: latest.draft.revision } : null);
+        setDraftSavedAt(latest.draft?.createdAt ?? null);
+        setServerResult(null);
+        setServerIssues(null);
+        setConflict(null);
+        if (hadChanges) setRecovered(mine);
+        toast.info(latest.draft ? `Loaded the latest draft (revision ${latest.draft.revision}).` : 'Loaded the latest version. There is no draft any more.');
       },
+      onError: (e) => toast.error(`Could not load the latest draft: ${errorMessage(e)}. Your changes are still in the builder.`),
     });
+  }
+
+  function onReapplyRecovered() {
+    if (!recovered) return;
+    const next = fromDefinition(recovered);
+    setSteps(next);
+    setSelectedKey(next[0]?.key ?? null);
+    setRecovered(null);
+    setAnnouncement('Your changes were re-applied on top of the latest draft. Review them, then save.');
   }
 
   function onValidate() {
@@ -207,16 +301,28 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
       setServerIssues(null);
       setConfirmDiscard(false);
     };
-    if (draftId) {
-      discard.mutate(undefined, {
+    if (serverDraft) {
+      discard.mutate({ draftId: serverDraft.id, expectedRevision: serverDraft.revision }, {
         onSuccess: () => {
-          setDraftId(null);
+          setServerDraft(null);
           setDraftSavedAt(null);
           finish();
           toast.success('Draft discarded.');
         },
         onError: (e) => {
           setConfirmDiscard(false);
+          // NO_DRAFT here means the draft this builder loaded was published or discarded by someone else.
+          const gone =
+            isApiError(e) && e.code === 'NO_DRAFT'
+              ? { details: { expectedDraftId: serverDraft.id, expectedRevision: serverDraft.revision, currentDraftId: null, currentRevision: null } }
+              : null;
+          const stale = draftConflictFrom(e) ?? gone;
+          if (stale) {
+            // Someone else saved a newer revision: it was not deleted, and the user's content stays.
+            setConflict({ action: 'discard', details: stale.details });
+            toast.error('Not discarded: someone else changed this draft.');
+            return;
+          }
           toast.error(errorMessage(e));
         },
       });
@@ -226,18 +332,26 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
   }
 
   function onPublish() {
-    if (!draftId || publish.isPending) return;
+    if (!serverDraft || publish.isPending || conflict) return;
     const note = changeNote.trim();
     publish.mutate(
-      { draftId, ...(note ? { changeNote: note } : {}) },
+      { draftId: serverDraft.id, expectedRevision: serverDraft.revision, ...(note ? { changeNote: note } : {}) },
       {
         onSuccess: (version) => {
           setPublishOpen(false);
-          setDraftId(null);
+          setServerDraft(null);
           toast.success(`Published version v${version.versionNumber ?? ''}.`);
           navigate(`/workflows/${workflow.id}?tab=versions`);
         },
         onError: (e) => {
+          const stale = draftConflictFrom(e);
+          if (stale) {
+            // Nothing was published: the reviewed revision is no longer the current draft.
+            setPublishOpen(false);
+            setConflict({ action: 'publish', details: stale.details });
+            toast.error('Not published: someone else changed this draft.');
+            return;
+          }
           const issues = issuesFromError(e);
           if (issues) setServerIssues(issues);
         },
@@ -245,7 +359,9 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
     );
   }
 
-  const publishBlockReason = dirty
+  const publishBlockReason = conflict
+    ? 'Load the latest draft first'
+    : dirty
     ? 'Save the draft before publishing'
     : !draftId
       ? 'Save a draft first; only a saved draft can be published'
@@ -264,6 +380,7 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
           <>
             {dirty ? <Badge tone="warning">Unsaved changes</Badge> : draftId ? <Badge tone="info">Draft saved</Badge> : <Badge>No draft</Badge>}
             {draftSavedAt && draftId ? <span>Draft saved {formatRelative(draftSavedAt)}</span> : null}
+            {serverDraft ? <span>Revision {serverDraft.revision}</span> : null}
             {workflow.latestPublishedVersionNumber ? <span>Latest published: v{workflow.latestPublishedVersionNumber}</span> : <span>Never published</span>}
           </>
         }
@@ -278,13 +395,19 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
             <Button
               variant="danger-ghost"
               icon={<Undo2 size={14} />}
-              disabled={!dirty && !draftId}
-              disabledReason="Nothing to discard"
+              disabled={(!dirty && !draftId) || conflict !== null}
+              disabledReason={conflict ? 'Load the latest draft first' : 'Nothing to discard'}
               onClick={() => setConfirmDiscard(true)}
             >
               Discard
             </Button>
-            <Button icon={<Save size={14} />} onClick={onSave} loading={save.isPending} disabled={!dirty} disabledReason="No unsaved changes">
+            <Button
+              icon={<Save size={14} />}
+              onClick={onSave}
+              loading={save.isPending}
+              disabled={!dirty || conflict !== null}
+              disabledReason={conflict ? 'Load the latest draft first' : 'No unsaved changes'}
+            >
               Save draft
             </Button>
             <Button
@@ -307,6 +430,65 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
       <p className="sr-only" aria-live="polite">
         {announcement}
       </p>
+
+      {conflict ? (
+        <div role="alert" className="mb-4">
+          <Callout
+            tone="danger"
+            icon={<CircleAlert size={15} />}
+            title={
+              conflict.action === 'publish'
+                ? 'Not published: someone else changed this draft'
+                : conflict.action === 'discard'
+                  ? 'Not discarded: someone else changed this draft'
+                  : 'Draft not saved: someone else changed this draft'
+            }
+            action={
+              <Button variant="primary" size="sm" icon={<RefreshCw size={13} />} loading={reload.isPending} onClick={onLoadLatest}>
+                Load latest draft
+              </Button>
+            }
+          >
+            <p>
+              {conflict.details?.currentRevision != null
+                ? `The server now has revision ${conflict.details.currentRevision} of the draft${
+                    conflict.details.expectedRevision != null && conflict.details.currentDraftId === conflict.details.expectedDraftId
+                      ? `; you were editing revision ${conflict.details.expectedRevision}`
+                      : ''
+                  }.`
+                : 'The draft you were editing was published or discarded by someone else.'}{' '}
+              {conflict.action === 'publish' ? 'Nothing was published. ' : conflict.action === 'discard' ? 'Nothing was discarded. ' : 'Nothing was overwritten. '}
+              Your changes are still in the builder. Load the latest draft to continue; a copy of your changes stays available so you can re-apply them.
+            </p>
+          </Callout>
+        </div>
+      ) : null}
+
+      {recovered ? (
+        <div className="mb-4 space-y-2">
+          <Callout
+            tone="warning"
+            icon={<GitMerge size={15} />}
+            title="Your changes from before the reload"
+            action={
+              <div className="flex gap-2">
+                <Button size="sm" onClick={() => setRecovered(null)}>
+                  Dismiss
+                </Button>
+                <Button size="sm" variant="primary" onClick={onReapplyRecovered}>
+                  Re-apply my changes
+                </Button>
+              </div>
+            }
+          >
+            <p>
+              The builder now shows the latest server state{serverDraft ? ` (revision ${serverDraft.revision})` : ''}. Re-applying replaces it with your
+              version; nothing is saved until you choose Save draft. You can also copy your version below.
+            </p>
+          </Callout>
+          <JsonViewer value={recovered} label="Your unsaved version" maxHeight={240} />
+        </div>
+      ) : null}
 
       <div className="grid gap-4 lg:grid-cols-[minmax(260px,340px)_1fr]">
         <div className="space-y-4">
@@ -531,7 +713,7 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
         <div className="space-y-4">
           {publish.isError ? (
             <InlineError>
-              {isApiError(publish.error) && publish.error.code === 'DRAFT_CHANGED'
+              {isApiError(publish.error) && (publish.error.code === 'DRAFT_CHANGED' || publish.error.code === DRAFT_REVISION_CONFLICT)
                 ? 'The draft changed since you loaded it (another session may have saved it). Reload the builder to review the latest draft before publishing.'
                 : isApiError(publish.error) && publish.error.code === 'NO_DRAFT'
                   ? 'There is no saved draft to publish. Save the draft and try again.'
@@ -551,7 +733,11 @@ function Builder({ workflow, catalog }: { workflow: WorkflowDetailDto; catalog: 
       <ConfirmDialog
         open={blocker.state === 'blocked'}
         title="Leave without saving?"
-        message="You have unsaved changes in this workflow draft. They will be lost if you leave."
+        message={
+          recovered && !dirty
+            ? 'Your changes from before the reload have not been re-applied or saved. They will be lost if you leave.'
+            : 'You have unsaved changes in this workflow draft. They will be lost if you leave.'
+        }
         confirmLabel="Leave page"
         cancelLabel="Stay"
         onConfirm={() => blocker.proceed?.()}

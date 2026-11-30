@@ -15,6 +15,13 @@
       "when": 1795990397890,
       "tag": "0001_db_guards",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796052365435,
+      "tag": "0002_draft_revision",
+      "breakpoints": true
     }
   ]
 }
