@@ -8,6 +8,14 @@ import {
   effectiveApprovalRequired,
   findActivity,
   DEFINITION_LIMITS,
+  DRAFT_REVISION_CONFLICT,
+  discardDraftQuerySchema,
+  draftRevisionConflictDetailsSchema,
+  draftRevisionSchema,
+  publishVersionRequestSchema,
+  saveDraftRequestSchema,
+  type ApiErrorBody,
+  type WorkflowVersionDto,
 } from './index';
 
 const logStep = (id: string) => ({
@@ -127,5 +135,79 @@ describe('canonicalJson', () => {
     expect(canonicalJson({ b: 1, a: { d: 2, c: [3, { f: 1, e: 2 }] }, u: undefined })).toBe(
       '{"a":{"c":[3,{"e":2,"f":1}],"d":2},"b":1}',
     );
+  });
+});
+
+describe('draft revision contracts', () => {
+  const DRAFT = '11111111-1111-4111-8111-111111111111';
+  const definition = { steps: [logStep('a')] };
+
+  it('accepts revisions from 1 to the int4 maximum only', () => {
+    for (const ok of [1, 2, 2_147_483_647]) expect(draftRevisionSchema.safeParse(ok).success).toBe(true);
+    for (const bad of [0, -1, 1.5, 2_147_483_648, '1', null, undefined]) expect(draftRevisionSchema.safeParse(bad).success).toBe(false);
+  });
+
+  it('save requires draftId and expectedRevision together (or both null for a first draft)', () => {
+    expect(saveDraftRequestSchema.parse({ definition, draftId: DRAFT, expectedRevision: 3 })).toEqual({ definition, draftId: DRAFT, expectedRevision: 3 });
+    expect(saveDraftRequestSchema.safeParse({ definition, draftId: null, expectedRevision: null }).success).toBe(true);
+    expect(saveDraftRequestSchema.safeParse({ definition }).success).toBe(false);
+    expect(saveDraftRequestSchema.safeParse({ definition, draftId: DRAFT, expectedRevision: null }).success).toBe(false);
+    expect(saveDraftRequestSchema.safeParse({ definition, draftId: null, expectedRevision: 1 }).success).toBe(false);
+    expect(saveDraftRequestSchema.safeParse({ definition, draftId: DRAFT, expectedRevision: 1, revision: 9 }).success).toBe(false);
+  });
+
+  it('publish requires the reviewed draftId and revision', () => {
+    expect(publishVersionRequestSchema.safeParse({ draftId: DRAFT, expectedRevision: 2 }).success).toBe(true);
+    expect(publishVersionRequestSchema.safeParse({ draftId: DRAFT, expectedRevision: 2, changeNote: 'ok' }).success).toBe(true);
+    expect(publishVersionRequestSchema.safeParse({ draftId: DRAFT }).success).toBe(false);
+    expect(publishVersionRequestSchema.safeParse({ draftId: DRAFT, expectedRevision: 2, versionNumber: 5 }).success).toBe(false);
+  });
+
+  it('discard names the draft id and revision (query strings are coerced)', () => {
+    expect(discardDraftQuerySchema.parse({ draftId: DRAFT, expectedRevision: '4' })).toEqual({ draftId: DRAFT, expectedRevision: 4 });
+    expect(discardDraftQuerySchema.safeParse({ draftId: DRAFT }).success).toBe(false);
+    expect(discardDraftQuerySchema.safeParse({ draftId: DRAFT, expectedRevision: '0' }).success).toBe(false);
+    expect(discardDraftQuerySchema.safeParse({ draftId: DRAFT, expectedRevision: '1.5' }).success).toBe(false);
+    expect(discardDraftQuerySchema.safeParse({ draftId: DRAFT, expectedRevision: 'abc' }).success).toBe(false);
+    expect(discardDraftQuerySchema.safeParse({ draftId: DRAFT, expectedRevision: '' }).success).toBe(false);
+    expect(discardDraftQuerySchema.safeParse({ draftId: DRAFT, expectedRevision: '2', force: 'true' }).success).toBe(false);
+  });
+
+  it('describes the 409 conflict body', () => {
+    const body: ApiErrorBody = {
+      statusCode: 409,
+      code: DRAFT_REVISION_CONFLICT,
+      message: 'The draft was changed by someone else and is now at revision 4.',
+      details: { expectedDraftId: DRAFT, expectedRevision: 3, currentDraftId: DRAFT, currentRevision: 4 },
+    };
+    expect(DRAFT_REVISION_CONFLICT).toBe('DRAFT_REVISION_CONFLICT');
+    expect(draftRevisionConflictDetailsSchema.safeParse(body.details).success).toBe(true);
+    // A draft that no longer exists is reported with null current fields.
+    expect(
+      draftRevisionConflictDetailsSchema.safeParse({ expectedDraftId: DRAFT, expectedRevision: 3, currentDraftId: null, currentRevision: null }).success,
+    ).toBe(true);
+    // Strict: no extra fields (e.g. draft content) may appear in the details.
+    expect(
+      draftRevisionConflictDetailsSchema.safeParse({ ...(body.details as object), definition }).success,
+    ).toBe(false);
+    expect(draftRevisionConflictDetailsSchema.safeParse({ expectedRevision: 3 }).success).toBe(false);
+  });
+
+  it('carries the revision on version responses', () => {
+    const dto: WorkflowVersionDto = {
+      id: DRAFT,
+      workflowId: DRAFT,
+      status: 'DRAFT',
+      versionNumber: null,
+      revision: 1,
+      definition,
+      registryVersion: null,
+      createdAt: '2026-11-30T00:00:00.000Z',
+      createdBy: DRAFT,
+      publishedAt: null,
+      publishedBy: null,
+      changeNote: null,
+    };
+    expect(draftRevisionSchema.safeParse(dto.revision).success).toBe(true);
   });
 });

@@ -3,14 +3,18 @@ import { and, asc, count, desc, eq, ilike, inArray, max, sql, type SQL } from 'd
 import type { z } from 'zod';
 import {
   DEFINITION_LIMITS,
+  DRAFT_REVISION_CONFLICT,
   REGISTRY_VERSION,
   validateWorkflowDefinition,
   type createWorkflowRequestSchema,
   type DefinitionValidationDto,
+  type DiscardDraftQuery,
+  type DraftRevisionConflictDetails,
   type listWorkflowsQuerySchema,
   type Page,
   type PaginationQuery,
   type PublishVersionRequest,
+  type SaveDraftRequest,
   type UpdateWorkflowRequest,
   type WorkflowDefinition,
   type WorkflowDetailDto,
@@ -44,6 +48,7 @@ export function toVersionDto(row: WorkflowVersionRow): WorkflowVersionDto {
     workflowId: row.workflowId,
     status: row.status,
     versionNumber: row.versionNumber,
+    revision: row.revision,
     definition: row.definition,
     registryVersion: row.registryVersion,
     createdAt: row.createdAt.toISOString(),
@@ -52,6 +57,27 @@ export function toVersionDto(row: WorkflowVersionRow): WorkflowVersionDto {
     publishedBy: row.publishedBy,
     changeNote: row.changeNote,
   };
+}
+
+/**
+ * 409 DRAFT_REVISION_CONFLICT: the client edited (or reviewed) a draft revision that is no longer current.
+ * `current` is the draft on the server now (undefined when there is none). Only ids and revision numbers
+ * are returned, never draft content or internal errors.
+ */
+export function draftRevisionConflict(
+  expected: { draftId: string | null; expectedRevision: number | null },
+  current: Pick<WorkflowVersionRow, 'id' | 'revision'> | undefined,
+): AppError {
+  const details: DraftRevisionConflictDetails = {
+    expectedDraftId: expected.draftId,
+    expectedRevision: expected.expectedRevision,
+    currentDraftId: current?.id ?? null,
+    currentRevision: current?.revision ?? null,
+  };
+  const message = current
+    ? `The draft was changed by someone else and is now at revision ${current.revision}. Reload the latest draft and re-apply your changes.`
+    : 'The draft you edited no longer exists (it was published or discarded). Reload the workflow and re-apply your changes.';
+  return AppError.conflict(DRAFT_REVISION_CONFLICT, message, details);
 }
 
 interface VersionInfo {
@@ -267,23 +293,48 @@ export class WorkflowService {
 
   // ---------- Drafts ----------
 
-  /** Saves the draft (incomplete drafts allowed). Creates a new draft when none exists, e.g. after a publish. */
-  async saveDraft(id: string, definition: WorkflowDefinition, ctx: RequestContext): Promise<WorkflowVersionDto> {
+  /**
+   * Saves the draft (incomplete drafts allowed) with optimistic concurrency:
+   * - `draftId` + `expectedRevision`: one conditional UPDATE (`WHERE id = draftId AND status = 'DRAFT'
+   *   AND revision = expectedRevision`, `SET revision = revision + 1`). If another save, a publish or a
+   *   discard got there first, no row matches and the request fails with 409 DRAFT_REVISION_CONFLICT.
+   * - both null: creates a new draft at revision 1 (e.g. after a publish), only if none exists. The partial
+   *   unique index (one draft per workflow) turns a concurrent second create into a no-op and then a 409.
+   * The workflow row lock still serialises writers; the conditional statements are the guarantee.
+   */
+  async saveDraft(id: string, input: SaveDraftRequest, ctx: RequestContext): Promise<WorkflowVersionDto> {
     const actor = requireActor(ctx);
+    const { definition } = input;
     if (definitionSize(definition) > DEFINITION_LIMITS.maxDefinitionBytes) {
       throw AppError.badRequest('DEFINITION_TOO_LARGE', `Definition exceeds ${DEFINITION_LIMITS.maxDefinitionBytes} bytes.`);
     }
     return this.db.transaction(async (tx) => {
       await this.lockEditable(tx, id);
-      const existing = await this.findDraft(tx, id);
       const now = new Date();
-      const [row] = existing
-        ? await tx
-            .update(workflowVersions)
-            .set({ definition, updatedAt: now })
-            .where(and(eq(workflowVersions.id, existing.id), eq(workflowVersions.status, 'DRAFT')))
-            .returning()
-        : await tx.insert(workflowVersions).values({ workflowId: id, status: 'DRAFT', definition, createdBy: actor.id }).returning();
+      let row: WorkflowVersionRow | undefined;
+      if (input.draftId === null || input.expectedRevision === null) {
+        const existing = await this.findDraft(tx, id);
+        if (existing) throw draftRevisionConflict(input, existing);
+        [row] = await tx
+          .insert(workflowVersions)
+          .values({ workflowId: id, status: 'DRAFT', definition, createdBy: actor.id })
+          .onConflictDoNothing()
+          .returning();
+      } else {
+        [row] = await tx
+          .update(workflowVersions)
+          .set({ definition, revision: sql`${workflowVersions.revision} + 1`, updatedAt: now })
+          .where(
+            and(
+              eq(workflowVersions.id, input.draftId),
+              eq(workflowVersions.workflowId, id),
+              eq(workflowVersions.status, 'DRAFT'),
+              eq(workflowVersions.revision, input.expectedRevision),
+            ),
+          )
+          .returning();
+      }
+      if (!row) throw draftRevisionConflict(input, await this.findDraft(tx, id));
       await tx.update(workflows).set({ updatedAt: now }).where(eq(workflows.id, id));
       await this.audit.record(
         {
@@ -292,21 +343,37 @@ export class WorkflowService {
           targetType: 'workflow',
           targetId: id,
           requestId: ctx.requestId,
-          metadata: { versionId: row!.id, stepCount: definition.steps.length, newDraft: !existing },
+          metadata: { versionId: row.id, revision: row.revision, stepCount: definition.steps.length, newDraft: input.draftId === null },
         },
         tx,
       );
-      return toVersionDto(row!);
+      return toVersionDto(row);
     });
   }
 
-  async discardDraft(id: string, ctx: RequestContext): Promise<void> {
+  /**
+   * Discards the draft the client names, only if it is still at the expected revision: one conditional
+   * DELETE (`WHERE id = draftId AND status = 'DRAFT' AND revision = expectedRevision`). A newer draft saved
+   * by someone else is never deleted (409 DRAFT_REVISION_CONFLICT); no draft at all is 409 NO_DRAFT.
+   */
+  async discardDraft(id: string, expected: DiscardDraftQuery, ctx: RequestContext): Promise<void> {
     const actor = requireActor(ctx);
     await this.db.transaction(async (tx) => {
       await this.lockEditable(tx, id);
       const draft = await this.findDraft(tx, id);
       if (!draft) throw AppError.conflict('NO_DRAFT', 'This workflow has no draft.');
-      await tx.delete(workflowVersions).where(and(eq(workflowVersions.id, draft.id), eq(workflowVersions.status, 'DRAFT')));
+      const deleted = await tx
+        .delete(workflowVersions)
+        .where(
+          and(
+            eq(workflowVersions.id, expected.draftId),
+            eq(workflowVersions.workflowId, id),
+            eq(workflowVersions.status, 'DRAFT'),
+            eq(workflowVersions.revision, expected.expectedRevision),
+          ),
+        )
+        .returning({ id: workflowVersions.id });
+      if (deleted.length === 0) throw draftRevisionConflict(expected, draft);
       await tx.update(workflows).set({ updatedAt: new Date() }).where(eq(workflows.id, id));
       await this.audit.record(
         {
@@ -315,7 +382,7 @@ export class WorkflowService {
           targetType: 'workflow',
           targetId: id,
           requestId: ctx.requestId,
-          metadata: { versionId: draft.id },
+          metadata: { versionId: draft.id, revision: draft.revision },
         },
         tx,
       );
@@ -336,18 +403,17 @@ export class WorkflowService {
 
   /**
    * Publishes the current draft as the next immutable version. One transaction: lock the workflow row,
-   * check the draft id the user reviewed, validate, assign `max(version_number) + 1` (ADR-005).
+   * check the draft id and revision the user reviewed, validate exactly that content, assign
+   * `max(version_number) + 1` (ADR-005). The final UPDATE is conditional on the same revision, so stale
+   * content can never become a published version.
    */
   async publish(id: string, input: PublishVersionRequest, ctx: RequestContext): Promise<WorkflowVersionDto> {
     const actor = requireActor(ctx);
     return this.db.transaction(async (tx) => {
       await this.lockEditable(tx, id);
       const draft = await this.findDraft(tx, id);
-      if (!draft) throw AppError.conflict('NO_DRAFT', 'This workflow has no draft to publish.');
-      if (draft.id !== input.draftId) {
-        throw AppError.conflict('DRAFT_CHANGED', 'The draft changed since you reviewed it. Reload and review it again.', {
-          currentDraftId: draft.id,
-        });
+      if (!draft || draft.id !== input.draftId || draft.revision !== input.expectedRevision) {
+        throw draftRevisionConflict(input, draft);
       }
       const validation = validateWorkflowDefinition(draft.definition);
       if (!validation.valid) {
@@ -370,9 +436,15 @@ export class WorkflowService {
           changeNote: input.changeNote ?? null,
           updatedAt: now,
         })
-        .where(and(eq(workflowVersions.id, draft.id), eq(workflowVersions.status, 'DRAFT')))
+        .where(
+          and(
+            eq(workflowVersions.id, draft.id),
+            eq(workflowVersions.status, 'DRAFT'),
+            eq(workflowVersions.revision, input.expectedRevision),
+          ),
+        )
         .returning();
-      if (!row) throw AppError.conflict('DRAFT_CHANGED', 'The draft changed while publishing. Reload and try again.');
+      if (!row) throw draftRevisionConflict(input, await this.findDraft(tx, id));
       await tx.update(workflows).set({ updatedAt: now }).where(eq(workflows.id, id));
       await this.audit.record(
         {
@@ -381,7 +453,7 @@ export class WorkflowService {
           targetType: 'workflow',
           targetId: id,
           requestId: ctx.requestId,
-          metadata: { versionId: row.id, versionNumber, registryVersion: REGISTRY_VERSION, stepCount: row.definition.steps.length },
+          metadata: { versionId: row.id, versionNumber, revision: row.revision, registryVersion: REGISTRY_VERSION, stepCount: row.definition.steps.length },
         },
         tx,
       );

@@ -30,6 +30,84 @@ API base path:
 - GET /api/v1/workflows
 - GET /api/v1/workflows/:id
 - POST /api/v1/workflows/:id/versions
+- PUT /api/v1/workflows/:id/draft
+- DELETE /api/v1/workflows/:id/draft
+
+### Draft revisions (optimistic concurrency)
+
+Several Owners may edit the same workflow. Every draft carries an integer
+`revision` so that a stale editor can never overwrite newer work or publish
+content they did not review.
+
+Lifecycle:
+- A new draft starts at `revision: 1` (workflow create, duplicate, or the
+  first save after a publish or discard).
+- Every successful save adds 1. Failed saves (validation, size, conflict)
+  change nothing.
+- Publishing turns the draft into an immutable version that keeps the
+  revision it was published at. The next draft starts again at 1.
+- Responses that contain a version (`WorkflowVersionDto`, including
+  `draft` in the workflow detail) include `revision`.
+
+Save — `PUT /workflows/:id/draft`:
+
+{
+  "definition": { "steps": [ ... ] },
+  "draftId": "<draft id the client loaded>",
+  "expectedRevision": 3
+}
+
+- `draftId` and `expectedRevision` are required and are either both set
+  (update that draft only if it is still at that revision) or both `null`
+  (the client saw no draft; create one only if none exists).
+- The update is one conditional statement
+  (`... WHERE id = draftId AND status = 'DRAFT' AND revision = expectedRevision`,
+  `SET revision = revision + 1`) inside the transaction that locks the
+  workflow row, so two requests can never both succeed for one revision.
+- Matching the draft id as well as the revision prevents ABA mistakes: a
+  new draft created after a publish can reach the same revision number.
+
+Publish — `POST /workflows/:id/versions`:
+
+{
+  "draftId": "<draft id the user reviewed>",
+  "expectedRevision": 3,
+  "changeNote": "optional"
+}
+
+- The server validates exactly that revision and publishes it with an
+  UPDATE that is conditional on the same revision, in one transaction.
+  A save that commits first makes the publish fail; a publish that commits
+  first makes the save fail. Stale content is never published.
+
+Conflict — HTTP 409 for a stale save or publish:
+
+{
+  "statusCode": 409,
+  "code": "DRAFT_REVISION_CONFLICT",
+  "message": "The draft was changed by someone else and is now at revision 4. Reload the latest draft and re-apply your changes.",
+  "details": {
+    "expectedDraftId": "<id>",
+    "expectedRevision": 3,
+    "currentDraftId": "<id or null>",
+    "currentRevision": 4
+  }
+}
+
+- `currentDraftId` / `currentRevision` are `null` when the workflow has no
+  draft any more (it was published or discarded). Only ids and revision
+  numbers are returned, never draft content or database errors.
+- Clients must not retry automatically. The web builder keeps the user's
+  unsaved content, offers "Load latest draft", and lets the user re-apply
+  and save their version explicitly on top of the latest revision.
+
+Discard — `DELETE /workflows/:id/draft?draftId=<id>&expectedRevision=3`:
+
+- Both query parameters are required. One conditional DELETE
+  (`WHERE id = draftId AND status = 'DRAFT' AND revision = expectedRevision`)
+  removes the draft only if it is still the revision the user saw, so a
+  newer draft saved by someone else is never deleted (409
+  `DRAFT_REVISION_CONFLICT`). No draft at all is 409 `NO_DRAFT`.
 
 ## 5. Execution APIs
 

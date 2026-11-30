@@ -2,6 +2,7 @@ import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Query
 import { z } from 'zod';
 import {
   createWorkflowRequestSchema,
+  discardDraftQuerySchema,
   duplicateWorkflowRequestSchema,
   listWorkflowsQuerySchema,
   paginationQuerySchema,
@@ -9,6 +10,7 @@ import {
   saveDraftRequestSchema,
   updateWorkflowRequestSchema,
   type DefinitionValidationDto,
+  type DiscardDraftQuery,
   type Page,
   type PaginationQuery,
   type PublishVersionRequest,
@@ -115,14 +117,18 @@ export class WorkflowController {
     @Body(new ZodPipe(saveDraftRequestSchema)) body: SaveDraftRequest,
     @ReqContext() ctx: RequestContext,
   ): Promise<WorkflowVersionDto> {
-    return this.workflows.saveDraft(id, body.definition, ctx);
+    return this.workflows.saveDraft(id, body, ctx);
   }
 
   @Delete(':id/draft')
   @HttpCode(204)
   @RequirePermissions('workflow:edit')
-  async discardDraft(@Param('id', workflowIdPipe) id: string, @ReqContext() ctx: RequestContext): Promise<void> {
-    await this.workflows.discardDraft(id, ctx);
+  async discardDraft(
+    @Param('id', workflowIdPipe) id: string,
+    @Query(new ZodPipe(discardDraftQuerySchema)) query: DiscardDraftQuery,
+    @ReqContext() ctx: RequestContext,
+  ): Promise<void> {
+    await this.workflows.discardDraft(id, query, ctx);
   }
 
   @Post(':id/draft/validate')
