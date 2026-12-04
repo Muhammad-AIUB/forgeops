@@ -5,16 +5,20 @@ changes can be committed without accepting ADR-025, and ADR-025 can be accepted 
 infrastructure.
 
 Evidence: `docs/security/ADR-021-SECURITY-ASSESSMENT.md` §11–§12, the final review below, and the test runs listed in
-§6. Nothing has been committed or pushed; CI has not run these changes.
+§6. **Status (updated after the post-commit review):** the security work was committed locally as `86b93d3` (code)
+and `446686f` (documentation) on `chore/production-deployment-readiness`; neither is pushed, so CI has not run on
+them. The post-commit review fixes C-1–C-3 (assessment §13) are committed locally in the two commits that follow `446686f`; also not pushed.
+*(When this brief was first written, nothing had been committed.)*
 
 ## Decision 1 — Accept ADR-025?
 
-**What would be accepted:** four application-level decisions, as implemented in the working tree of
-`chore/production-deployment-readiness`:
+**What would be accepted:** four application-level decisions, as implemented in commit `86b93d3` on
+`chore/production-deployment-readiness` together with the post-commit review fixes (assessment §13):
 
-1. **Restart fence.** The Worker Runtime refuses (`503 JOB_PREDATES_RUNTIME`, retried by the Control Plane Worker
-   with a new `jobId`) every job whose `issuedAt` is at or before its start time + 5 s, and starts listening only
-   after start + 10 s.
+1. **Restart fence.** The Worker Runtime refuses (`503 JOB_PREDATES_RUNTIME`) every job whose `issuedAt` is at or
+   before its start time + 5 s, and starts listening only after start + 10 s. The Control Plane Worker retries a
+   fenced or unconnectable dispatch with a new `jobId` for about 60 s (6 Temporal tries; C-1); a longer outage fails
+   the step, and the execution must be started again.
 2. **Key rotation with one previous public key per direction.** Manual, by configuration and restarts. No KMS, no
    automation, no key id in the envelope.
 3. **Restricted launch.** `npm run start -w @forgeops/worker-runtime` gives the runtime a minimal environment and
@@ -112,10 +116,12 @@ currently fixed and credential-free.
 
 ## Decision 4 — Commit authorization
 
-Requested separately from Decisions 1–3. Proposed scope: every modified and new file of the security work **except**
-`ARCHITECTURE_DECISIONS.md` (untracked, dated 2026-11-29, predates this work; not part of it — leave it uncommitted
-and untouched). See the final report for the file list and commit messages. No database migration is included or
-needed.
+**Granted and done:** the owner authorized two local commits, created as `86b93d3` (code) and `446686f`
+(documentation). `ARCHITECTURE_DECISIONS.md` (untracked, dated 2026-11-29, predates this work) was left uncommitted
+and untouched. No database migration is included or needed.
+
+The post-commit review fixes (C-1–C-3) were authorized separately and committed locally after `446686f`. **Open:**
+pushing needs its own decision.
 
 ## Key rotation runbook (manual; nothing is automated)
 
@@ -134,7 +140,7 @@ Settings (actual names in the code):
    processes refuse it.
 3. **Rotate the job-signing (Control Plane) key:**
    1. Worker Runtime: `CONTROL_PLANE_PUBLIC_KEY_PATH=<new public>`, `CONTROL_PLANE_PREVIOUS_PUBLIC_KEY_PATH=<old
-      public>`; restart (≈10 s fence; dispatches retry).
+      public>`; restart (≈10 s fence; dispatches retry for about 60 s, then fail).
    2. Control Plane Worker: `DISPATCH_PRIVATE_KEY_PATH=<new private>`; restart.
    3. Wait at least 2 minutes (job TTL ≈ 65 s), then remove `CONTROL_PLANE_PREVIOUS_PUBLIC_KEY_PATH` and restart the
       runtime. The old key is now revoked.
@@ -143,8 +149,12 @@ Settings (actual names in the code):
       `WORKER_RUNTIME_PREVIOUS_PUBLIC_KEY_PATH=<old public>`; restart.
    2. Worker Runtime: `WORKER_RUNTIME_PRIVATE_KEY_PATH=<new private>`; restart.
    3. Remove `WORKER_RUNTIME_PREVIOUS_PUBLIC_KEY_PATH`; restart the Control Plane Worker. Revoked.
-5. **In-flight jobs.** Jobs signed with the old key stay valid during the overlap; a job running on the runtime when
-   it restarts is lost and retried by Temporal with a new `jobId` (at-least-once).
+5. **Restarts and in-flight jobs.** Restart one process at a time and wait until it is healthy before the next
+   step. Jobs signed with the old key stay valid during the overlap. While the runtime restarts, dispatches fail as
+   "not ready" (the job did not run) and Temporal retries them with a new `jobId` for about 60 s; a restart longer
+   than that fails those steps (`INFRASTRUCTURE … no tries left`) and their executions must be started again. A job
+   running on the runtime when it stops is lost; its dispatch is retried only within the activity's Registry
+   `maximumAttempts` (it may have run: at-least-once). A key-mismatch failure is permanent and is never retried.
 6. **Validate.** Key ids in both logs match the new pairs; run one execution end to end; no `401 INVALID_SIGNATURE`
    and no `dispatch.invalid_result` audit events.
 7. **Retire** the old private key files from the secret store once both previous-key settings are gone.
@@ -169,7 +179,9 @@ or the other direction's key, stops the process at start-up.
   (starts the runtime with `npm run start -w @forgeops/worker-runtime` — the restricted launcher, not
   `start:unrestricted` — then smoke and Playwright).
 - Expected local baseline: contracts 26, Worker Runtime 79, web 60, API unit 127, API integration 284 (16 files,
-  includes the 4 result-recording tests), Playwright 13 (not re-run in the final review).
+  includes the 4 result-recording tests), Playwright 13 (not re-run in the final review). With the
+  post-commit review fixes (assessment §13): API unit 178 (15 files), API integration 290 (17 files, includes
+  `dispatch-restart.int.test.ts`); smoke and Playwright not re-run locally.
 - Artifacts: stack logs (incl. `worker-runtime.log`) and Playwright results are uploaded only if `full-stack` fails.
 - **If the launcher behaves differently on Linux:** check `worker-runtime.log` for `Refusing to launch: … links outside
   the Worker Runtime read allowlist` (npm workspace symlinks on Linux are symlinks, not junctions — compare
@@ -185,3 +197,6 @@ or the other direction's key, stops the process at start-up.
   denied by Node). Use only `npm run start` in production.
 - `NODE_ENV` defaults to `development`; a production deployment that forgets `NODE_ENV=production` gets development
   behaviour for every check.
+- Post-commit review residual (C-1): a dispatch try that Temporal itself times out (Control Plane Worker crash,
+  heartbeat timeout) is retried up to the plan's try limit (6), because the activity cannot see why the previous try
+  ended; in that rare case a step can run up to 6 times instead of 3 (at-least-once, as before).

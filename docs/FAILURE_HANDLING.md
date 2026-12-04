@@ -27,22 +27,43 @@ Temporal durability and activity recovery mechanisms
 should help recover execution.
 
 ### Worker Runtime Dispatch Failures (ADR-021)
-- Worker Runtime unreachable, connection refused, or
-  dispatch timeout: transient. Temporal retries the
-  dispatch activity for the same logical attempt,
-  with a new job ID.
-- Lost response after the Worker Runtime executed
-  the job: the retry executes the activity again.
-  Activities must be idempotent, and Execution
-  deduplicates by `executionId + stepId + attempt`.
-- Forged, malformed or schema-invalid result:
-  permanent (non-retryable). The result is not
-  recorded and an audit security event is created.
-- Job refused with `JOB_PREDATES_RUNTIME` (503)
-  right after a Worker Runtime restart (restart
-  fence, ADR-025 Proposed): transient; retried with
-  a new job ID. `JOB_REPLAYED` and `BUSY` are also
-  transient.
+Every try of the dispatch activity sends a new job ID
+for the same logical attempt. Temporal does the
+retries (each try is visible in its history); the
+HTTP client never retries by itself. A try that ends
+without a verified result falls into one of three
+kinds (`control-plane.activities.ts`, C-1):
+
+- **Not ready — the job certainly did not run.** No
+  connection could be made (refused, host not found,
+  network unreachable, connect timeout), or the
+  Worker Runtime refused the job before running it:
+  `503 JOB_PREDATES_RUNTIME` (restart fence, ADR-025
+  Proposed) or `503 BUSY`. Retried until the step's
+  **Temporal try limit** (§2.1).
+- **May have run.** HTTP timeout, a connection broken
+  after the request was sent, a redirect, 5xx, 408,
+  429, `JOB_REPLAYED`. Retried only while the try
+  number is below the Registry's `maximumAttempts`
+  (the **run limit**), as before C-1. A lost response
+  after the Worker Runtime executed the job means the
+  retry executes the activity again: activities must
+  be idempotent, and Execution deduplicates by
+  `executionId + stepId + attempt`.
+- **Permanent — never retried.** The job was
+  rejected: `401 INVALID_SIGNATURE` (also a key
+  mismatch during a rotation), `403 JOB_EXPIRED`,
+  `403 JOB_NOT_YET_VALID`, `400 INVALID_ENVELOPE`,
+  unsupported protocol, `409 REGISTRY_VERSION_MISMATCH`,
+  activity not allowed. The step fails on that try.
+- Forged, malformed or schema-invalid result (also a
+  result signed with a key the Control Plane Worker
+  does not trust): permanent (non-retryable). The
+  result is not recorded and an audit security event
+  is created.
+- A failed outcome reported by the activity: retried
+  (if the activity marks it retryable) up to the run
+  limit; the final outcome is recorded.
 - Worker Runtime refuses to start (credentials in its
   environment, missing production keys, no process
   restrictions in production, one key pair for both
@@ -61,6 +82,71 @@ should help recover execution.
 - Add random jitter where appropriate.
 - Use activity-specific retry policies.
 - Do not retry non-retryable errors.
+
+### 2.1 Dispatch retry policy (C-1)
+
+`prepareExecution` records one plan per step in
+Temporal history (`dispatchPlanFor`):
+
+- **Backoff:** the Registry's (currently every
+  activity: 2 s, ×2, at most 30 s between tries).
+- **Temporal try limit:** the Registry's
+  `maximumAttempts`, raised until the backoff waits
+  add up to at least 60 s
+  (`RUNTIME_NOT_READY_WINDOW_MS`), and capped at 10
+  tries (`MAX_DISPATCH_TRIES`). With the current
+  Registry this is **6 tries** for every activity
+  (waits 2 + 4 + 8 + 16 + 30 = 60 s).
+- **Run limit:** the Registry's `maximumAttempts`
+  (3; 2 for `release.simulated-deploy`). A failed
+  outcome or a "may have run" failure on a try at or
+  beyond it ends the step. Only "not ready" failures
+  reach tries beyond it.
+
+So a step that may have run the activity is still
+retried at most as often as before, while a Worker
+Runtime restart (unreachable for start-up + the
+~10 s restart-fence listen delay, about 12 s) is
+survived with time to spare.
+
+**When the tries run out**, the step fails with
+category `INFRASTRUCTURE` and a reason such as
+`Worker Runtime not ready (no connection) on try 6 of
+6; no tries left`; the execution becomes FAILED.
+Nothing is recorded as the step's result. There is
+no step-level re-run in the MVP: the operator starts
+a new execution once the Worker Runtime is healthy.
+
+**Visibility:** every retried try appends a warning
+line to the execution's step log with Temporal's real
+try number (for example `Try 2 of up to 6: Worker
+Runtime not ready (503 JOB_PREDATES_RUNTIME); the job
+was not run; retrying`), and the Control Plane Worker
+logs the same line with the execution and step IDs.
+
+**Cancellation:** cancelling an execution while a
+dispatch waits between tries ends it at once; no
+further try is made (Temporal cancels the pending
+retry).
+
+**Why the restart fence stays:** the Worker Runtime's
+replay cache is in memory and is lost on restart. The
+fence refuses every job issued before the new process
+started, so a job captured before the restart cannot
+be replayed into the new process. The retry policy
+only makes the fence's refusals (and the connection
+errors while the runtime is down) survivable; a
+fenced job is never executed, and the retry is a new
+job with a new ID.
+
+**Residual:** a try that Temporal itself times out
+(Control Plane Worker crash or lost Temporal
+connection, heartbeat timeout) is retried by Temporal
+up to the try limit, because the activity cannot see
+why the previous try ended. Such a try may have run
+the activity, so in that rare case a step can run up
+to 6 times instead of 3. Delivery stays at-least-once;
+recording stays exactly-once.
 
 ## 3. Timeout Strategy
 
