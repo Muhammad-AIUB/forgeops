@@ -34,6 +34,35 @@ export const HTTP_TIMEOUT_MARGIN_MS = 15_000;
 export const HEARTBEAT_INTERVAL_MS = 5_000;
 export const HEARTBEAT_TIMEOUT_MS = 30_000;
 
+/**
+ * How long a dispatch keeps retrying while the Worker Runtime is not ready (C-1). A normal restart makes it
+ * unreachable for its start-up time plus the restart-fence listen delay (2 × 5 s clock skew), about 12 s;
+ * 60 s leaves room for a slow start. The Temporal retry policy gets enough tries for its backoff to cover
+ * this window; only "not ready" failures (the job was certainly not run) may use those extra tries.
+ */
+export const RUNTIME_NOT_READY_WINDOW_MS = 60_000;
+/** Upper bound on the Temporal tries of one dispatch, whatever the Registry retry policy says. */
+export const MAX_DISPATCH_TRIES = 10;
+
+/** Worker Runtime rejection codes returned before the job is executed (restart fence, concurrency or replay-cache limit). */
+const NOT_READY_CODES: ReadonlySet<string> = new Set(['JOB_PREDATES_RUNTIME', 'BUSY']);
+
+/**
+ * How a dispatch try that produced no verified result is handled (C-1):
+ * - `not_ready`: the job certainly did not run (no connection, or refused before execution). Retried up to the
+ *   plan's Temporal tries (`maxTries`).
+ * - `may_have_run`: the job may have run (timeout, broken connection, 5xx). Retried only while the try number is
+ *   below the Registry's `maximumAttempts` (`runLimit`), exactly as before C-1.
+ * - `permanent`: a rejected job (bad signature, expired, not allowed, ...). Never retried.
+ */
+type DispatchFailureKind = 'not_ready' | 'may_have_run' | 'permanent';
+
+interface ClassifiedDispatchFailure {
+  kind: DispatchFailureKind;
+  /** Short, non-sensitive description (fixed strings and sanitised codes only). */
+  detail: string;
+}
+
 /** The parts of Temporal's activity Context that dispatchStep uses (injectable for unit tests). */
 export interface DispatchContext {
   /** Temporal's retry counter for this activity (1-based). NOT the logical attempt (ADR-001 F6). */
@@ -75,7 +104,7 @@ export class ControlPlaneActivities {
 
   /** Derives per-step Temporal options from the Registry. Its result is recorded in history (replay-safe). */
   prepareExecution(input: { executionId: string; steps: StepRef[] }): Promise<StepDispatchPlan[]> {
-    return Promise.resolve(input.steps.map((s) => planFor(s.id, findActivity(s.activityType, s.activityVersion))));
+    return Promise.resolve(input.steps.map((s) => dispatchPlanFor(s.id, findActivity(s.activityType, s.activityVersion))));
   }
 
   markRunning(executionId: string): Promise<void> {
@@ -148,18 +177,27 @@ export class ControlPlaneActivities {
    * Because Execution keeps the FIRST result recorded for a key, only the FINAL outcome of a logical
    * attempt may be recorded:
    * - succeeded → recorded, return;
-   * - failed + retryable + Temporal tries remain → NOT recorded (a warning log line is appended); a
+   * - failed + retryable + try below the run limit → NOT recorded (a warning log line is appended); a
    *   retryable ApplicationFailure lets Temporal retry with a new jobId;
-   * - failed + (non-retryable OR last Temporal try) → recorded as failed, then a non-retryable
+   * - failed + (non-retryable OR try at the run limit) → recorded as failed, then a non-retryable
    *   ApplicationFailure ends the step;
    * - invalid/forged result → never recorded, audit security event, non-retryable INVALID_RESULT;
-   * - transport errors / 5xx → retryable INFRASTRUCTURE (nothing recorded).
+   * - no verified result (transport error or rejected job) → nothing recorded; see `failDispatch`.
+   *
+   * Two limits (C-1). `input.maximumAttempts` is Temporal's maximum tries for this dispatch (the plan's retry
+   * policy, `maxTries`). The Registry's `retry.maximumAttempts` (`runLimit`, never above `maxTries`) bounds the
+   * tries that may have run the activity: a failed outcome or a "may have run" failure on a try at or beyond it
+   * ends the step. Tries beyond `runLimit` are only reached through "not ready" failures, where the job
+   * certainly did not run, so a Worker Runtime restart does not use up the step's retries. Plans recorded
+   * before C-1 have `maxTries === runLimit` and behave as before.
    */
   async dispatchStep(input: DispatchStepInput, ctx: DispatchContext = currentDispatchContext()): Promise<DispatchStepResult> {
     const activity = findActivity(input.activityType, input.activityVersion);
     if (!activity || activity.availability.status !== 'available') {
       throw ApplicationFailure.nonRetryable('Step activity is not available in the Activity Registry', DISPATCH_FAILURE.PERMANENT);
     }
+    const maxTries = input.maximumAttempts;
+    const runLimit = Math.min(activity.retry.maximumAttempts, maxTries);
     const parsedInput = activity.inputSchema.safeParse(input.inputs);
     if (!parsedInput.success || !isRecord(parsedInput.data)) {
       throw ApplicationFailure.nonRetryable('Step input does not match the activity input schema', DISPATCH_FAILURE.PERMANENT);
@@ -205,14 +243,16 @@ export class ControlPlaneActivities {
       if (err instanceof WorkerRuntimeTransportError) {
         if (err.reason === 'too_large') return this.rejectResult(input, job, activity, new InvalidResultError('output_size'));
         if (err.reason === 'aborted') throw new CancelledFailure('Dispatch was cancelled');
-        throw ApplicationFailure.retryable(`Worker Runtime ${err.reason}`, DISPATCH_FAILURE.INFRASTRUCTURE);
+        return this.failDispatch(input, ctx, { maxTries, runLimit }, classifyTransportError(err));
       }
-      throw ApplicationFailure.retryable('Worker Runtime request failed', DISPATCH_FAILURE.INFRASTRUCTURE);
+      return this.failDispatch(input, ctx, { maxTries, runLimit }, { kind: 'may_have_run', detail: 'request failed' });
     } finally {
       clearInterval(heartbeat);
     }
 
-    if (response.status !== 200) throw this.rejectedJob(response.status, response.body);
+    if (response.status !== 200) {
+      return this.failDispatch(input, ctx, { maxTries, runLimit }, classifyRejectedJob(response.status, response.body));
+    }
 
     let result;
     try {
@@ -237,14 +277,14 @@ export class ControlPlaneActivities {
     }
 
     const failure = result.failure!;
-    const triesRemain = ctx.temporalAttempt < input.maximumAttempts;
+    const triesRemain = ctx.temporalAttempt < runLimit;
     if (failure.retryable && triesRemain) {
       await this.record(() =>
         this.execution.appendLog(
           input.executionId,
           input.stepId,
           'warn',
-          `Try ${ctx.temporalAttempt} of ${input.maximumAttempts} failed (${failure.category}); retrying`,
+          `Try ${ctx.temporalAttempt} failed (${failure.category}); retrying (a try that runs the activity is retried up to try ${runLimit})`,
         ), input.executionId);
       throw ApplicationFailure.retryable(failure.message, DISPATCH_FAILURE.TRANSIENT);
     }
@@ -295,16 +335,41 @@ export class ControlPlaneActivities {
     throw ApplicationFailure.nonRetryable(err.message, DISPATCH_FAILURE.INVALID_RESULT);
   }
 
-  /** The Worker Runtime refused the job (non-200). 5xx/408/429 are transient; other 4xx are permanent. */
-  private rejectedJob(status: number, body: unknown): ApplicationFailure {
-    const rawCode = isRecord(body) && typeof body.error === 'string' ? body.error : '';
-    const code = /^[A-Z_]{1,40}$/.test(rawCode) ? rawCode : 'UNKNOWN';
-    const message = `Worker Runtime rejected the job (${status} ${code})`;
-    if (status >= 500 || status === 408 || status === 429 || code === 'JOB_REPLAYED' || code === 'BUSY') {
-      return ApplicationFailure.retryable(message, DISPATCH_FAILURE.INFRASTRUCTURE);
+  /**
+   * Ends a dispatch try that produced no verified result (C-1). Nothing is recorded as the step result. A try
+   * that will be retried appends one warning line to the execution log (operator visibility) naming Temporal's
+   * real try number; the final failure's message reaches `failExecution` through the interpreter.
+   */
+  private async failDispatch(
+    input: DispatchStepInput,
+    ctx: DispatchContext,
+    limits: { maxTries: number; runLimit: number },
+    failure: ClassifiedDispatchFailure,
+  ): Promise<never> {
+    const tryNo = ctx.temporalAttempt;
+    const where = `execution ${input.executionId} step ${input.stepId}`;
+    if (failure.kind === 'permanent') {
+      const message = `Worker Runtime rejected the job (${failure.detail})`;
+      this.logger.warn(`${message} on try ${tryNo}; not retried (${where})`);
+      throw ApplicationFailure.nonRetryable(message, DISPATCH_FAILURE.PERMANENT);
     }
-    this.logger.warn(message);
-    return ApplicationFailure.nonRetryable(message, DISPATCH_FAILURE.PERMANENT);
+
+    const notReady = failure.kind === 'not_ready';
+    const what = notReady ? `Worker Runtime not ready (${failure.detail})` : `Worker Runtime ${failure.detail}`;
+    if (tryNo < (notReady ? limits.maxTries : limits.runLimit)) {
+      const line = notReady
+        ? `Try ${tryNo} of up to ${limits.maxTries}: ${what}; the job was not run; retrying`
+        : `Try ${tryNo} failed: ${what}; the job may have run; retrying (up to try ${limits.runLimit})`;
+      this.logger.warn(`${line} (${where})`);
+      await this.record(() => this.execution.appendLog(input.executionId, input.stepId, 'warn', line), input.executionId);
+      throw ApplicationFailure.retryable(what, DISPATCH_FAILURE.INFRASTRUCTURE);
+    }
+
+    const final = notReady
+      ? `${what} on try ${tryNo} of ${limits.maxTries}; no tries left`
+      : `${what} on try ${tryNo}; the job may have run, so it is not retried beyond try ${limits.runLimit}`;
+    this.logger.error(`${final} (${where})`);
+    throw ApplicationFailure.nonRetryable(final, DISPATCH_FAILURE.INFRASTRUCTURE);
   }
 
   /**
@@ -371,20 +436,62 @@ export class ControlPlaneActivities {
   }
 }
 
-function planFor(stepId: string, activity: ActivityDefinition | undefined): StepDispatchPlan {
+/**
+ * Per-step Temporal options. Backoff (initial interval, coefficient, maximum interval) is the Registry's. The
+ * maximum number of tries is the Registry's `maximumAttempts`, raised until the backoff covers
+ * `notReadyWindowMs` (C-1), and never above `MAX_DISPATCH_TRIES` unless the Registry itself asks for more.
+ * The extra tries are usable only by "not ready" failures (see `dispatchStep`).
+ */
+export function dispatchPlanFor(
+  stepId: string,
+  activity: Pick<ActivityDefinition, 'timeoutSeconds' | 'retry'> | undefined,
+  notReadyWindowMs: number = RUNTIME_NOT_READY_WINDOW_MS,
+): StepDispatchPlan {
   const timeoutSeconds = activity?.timeoutSeconds ?? 30;
   const retry = activity?.retry ?? { maximumAttempts: 1, initialIntervalSeconds: 1, backoffCoefficient: 2, maximumIntervalSeconds: 1 };
+  const backoff = {
+    initialIntervalMs: retry.initialIntervalSeconds * 1000,
+    backoffCoefficient: retry.backoffCoefficient,
+    maximumIntervalMs: retry.maximumIntervalSeconds * 1000,
+  };
   return {
     stepId,
     startToCloseTimeoutMs: timeoutSeconds * 1000 + DISPATCH_TIMEOUT_MARGIN_MS,
     heartbeatTimeoutMs: HEARTBEAT_TIMEOUT_MS,
-    retry: {
-      maximumAttempts: retry.maximumAttempts,
-      initialIntervalMs: retry.initialIntervalSeconds * 1000,
-      backoffCoefficient: retry.backoffCoefficient,
-      maximumIntervalMs: retry.maximumIntervalSeconds * 1000,
-    },
+    retry: { maximumAttempts: Math.max(retry.maximumAttempts, triesCovering(backoff, notReadyWindowMs)), ...backoff },
   };
+}
+
+/** Smallest number of tries whose Temporal backoff waits add up to at least `windowMs` (capped at MAX_DISPATCH_TRIES). */
+export function triesCovering(
+  backoff: { initialIntervalMs: number; backoffCoefficient: number; maximumIntervalMs: number },
+  windowMs: number,
+): number {
+  let tries = 1;
+  let waited = 0;
+  let interval = backoff.initialIntervalMs;
+  while (waited < windowMs && tries < MAX_DISPATCH_TRIES) {
+    waited += Math.min(interval, backoff.maximumIntervalMs);
+    interval *= backoff.backoffCoefficient;
+    tries += 1;
+  }
+  return tries;
+}
+
+function classifyTransportError(err: WorkerRuntimeTransportError): ClassifiedDispatchFailure {
+  if (err.reason === 'not_connected') return { kind: 'not_ready', detail: 'no connection' };
+  return { kind: 'may_have_run', detail: err.reason };
+}
+
+/** A non-200 answer from the Worker Runtime. The error code is sanitised; nothing else from the body is used. */
+function classifyRejectedJob(status: number, body: unknown): ClassifiedDispatchFailure {
+  const rawCode = isRecord(body) && typeof body.error === 'string' ? body.error : '';
+  const code = /^[A-Z_]{1,40}$/.test(rawCode) ? rawCode : 'UNKNOWN';
+  const detail = `${status} ${code}`;
+  if (status === 503 && NOT_READY_CODES.has(code)) return { kind: 'not_ready', detail };
+  if (status >= 500 || status === 408 || status === 429 || code === 'JOB_REPLAYED') return { kind: 'may_have_run', detail };
+  // INVALID_SIGNATURE, JOB_EXPIRED, JOB_NOT_YET_VALID, INVALID_ENVELOPE, REGISTRY_VERSION_MISMATCH, ...
+  return { kind: 'permanent', detail };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
