@@ -24,7 +24,7 @@ Legend: ✅ implemented, tested and integrated in the local stack · 🟡 partia
 | 10 | Execution monitor | ✅ | ✅ | ✅ | ✅ | 3 s polling while active; incremental logs; "run again" = new execution |
 | 11 | Audit & history | ✅ | ✅ | ✅ | ✅ | Append-only (no API + DB trigger); sensitive keys redacted |
 | 12 | Notifications | ✅ | ✅ | ✅ | ✅ | In-app only; deduplicated per event |
-| 13 | Settings & system health | ✅ | ✅ | ✅ | ✅ | Real checks for DB, Temporal, Control Plane Worker pollers, Worker Runtime, registry |
+| 13 | Settings & system health | ✅ | ✅ | ✅ | ✅ | Real checks for DB, Temporal, Control Plane Worker pollers, Worker Runtime, registry, approval signal delivery (L4.3) |
 
 ## Test results (local — not yet run in GitHub Actions)
 
@@ -42,6 +42,8 @@ All rows were re-run on 2026-11-30 after the approval decision atomicity change 
 | L4.1 live checks (real stack; extra API instance whose Temporal address is unreachable) | Approve / reject response with Temporal unreachable: before 5078–5358 ms (median 5250, n = 6), after 33–159 ms (median 49, n = 6); with Temporal reachable: before 67–94 ms (median 78), after 31–59 ms (median 49). All 12 executions of the "after" run reached the expected COMPLETED / FAILED; duplicate decisions answered 409. Crash checks: (A) outage API killed right after 3 commits → worker delivered all 3, executions COMPLETED; (B) Control Plane Worker stopped while 3 decisions committed → rows stayed undelivered (attempts 1) for 40 s, delivered after the worker restarted, executions COMPLETED; (C) two Control Plane Workers running → 4 decisions each claimed by exactly one worker (attempts 2 = API claim + one worker claim), executions COMPLETED. No undelivered decision left |
 | Typecheck (`tsc --noEmit`, incl. `typecheck:e2e`) | api, worker-runtime, web, contracts clean (`npm run typecheck`, `typecheck:e2e`; re-run after L4.2) |
 | Lint (ESLint 10, L4.2) | `npm run lint` exit 0: 211 files inspected (contracts 8, api 115, web 78, worker-runtime 6, root scripts + config 4), 0 errors, 0 warnings. Gate verified: deliberate violations in disposable files → exit 1, both reported; workspace without a `lint` script → exit 1; ignored/empty target → exit 2. Before L4.2 `npm run lint` linted nothing (see below) |
+| L4.3 (2026-12-01) | `apps/api` unit + integration: 343 / 343 passed (25 files). Of these, 33 are new: 21 unit (attention rules, error mapping, backoff, config validation, worker summary logging) and 12 integration (10 approval L4.3, 1 real-Temporal missing-workflow, 1 migration CHECK). The 10 L4.3 approval tests were also run 3× in a row, all passing. Contracts 20 / 20, worker-runtime 25 / 25, web 60 / 60. `npm run lint` and `npm run typecheck` exit 0. Full-stack smoke and Playwright were not re-run |
+| L4.3 live check (isolated API + worker, throwaway database, separate Temporal namespace) | 17 / 18 checks as planned. Passing: Temporal workflow terminated while waiting → approve 200 in 58 ms; listed `WORKFLOW_UNAVAILABLE`; health component down with overall `degraded`, `/health` ok, `control-plane-worker` up; one audit event; retry `in_progress`, then `failed WORKFLOW_UNAVAILABLE`; decision unchanged; a normal approval was delivered and its execution COMPLETED. Structured log events were present with correlation fields, and no comment or secret appeared. The failed check was the cancel assumption: cancel was accepted, the execution stuck in `CANCELLING`, and the decision became "not needed". The docs were corrected |
 | Builds | all workspaces build; web bundle warning (640 kB single chunk) |
 | Migration tests | fresh database (idempotent, columns match the module schemas, revision ≥ 1 enforced), upgrade of a pre-0002 database holding drafts and published versions (all get revision 1), and (L4) upgrade of a pre-0003 database holding approvals in every status (earlier decisions marked delivered, decider check enforced) |
 
@@ -109,6 +111,47 @@ Before: the root `lint` script was `npm run lint --workspaces --if-present`, no 
 
 Now: ESLint 10 flat config (`eslint.config.mjs`; `recommended` + typescript-eslint `recommended`, React hook rules for the web app, per-environment globals, not type-aware), a `lint` script in every workspace (`eslint . --max-warnings 0`), root `npm run lint` = all workspaces (no `--if-present`) then `lint:root`, and a separate `lint` job in `.github/workflows/ci.yml`. Dev dependencies (root, exact versions): `eslint`, `@eslint/js`, `typescript-eslint`, `globals`, `eslint-plugin-react-hooks`. Five genuine findings fixed without behaviour change: two useless initial assignments (`Tabs.tsx`, `lib/api.ts`), an unused import (`TeamPage.tsx`), an unused test constant (`WorkflowBuilderPage.test.tsx`), an unnecessary regex escape (`contracts/src/api.ts`, same matches). Reasons added to four existing `exhaustive-deps` disable comments. Details: `docs/CI.md` "Lint". The `lint` job has not yet run on a GitHub-hosted runner.
 
+## Approval signal observability and recovery (L4.3, 2026-12-01)
+
+**Problem before L4.3.** A failed approval signal was only logged, and why it failed was not stored. That had three consequences:
+- A Temporal outage could not be told apart from a workflow that no longer exists.
+- A decision whose workflow was gone (Temporal answers `WorkflowNotFoundError`, so the adapter raises `EXECUTION_NOT_ACTIVE`) was retried every 5 min forever, and nobody could see it.
+- Operators had no supported way to look at undelivered decisions or retry one.
+
+**What changed.**
+
+Files: `signal-delivery.ts`, `approvals.service.ts`, `approvals.controller.ts`, `system.service.ts`, `approval-signal-redelivery.ts`. Migration: `0004_approval_signal_last_error`.
+
+- **Schema (0004).** One nullable column, `approval_requests.signal_last_error`, with a `CHECK` that allows only `TEMPORAL_UNAVAILABLE`, `WORKFLOW_UNAVAILABLE`, `EXECUTION_NOT_FOUND` and `UNKNOWN`.
+  - The change is additive: no backfill and no table rewrite. Existing rows keep NULL.
+  - Every other value the operators see is derived from the 0003 columns.
+- **Attention rules.** One pure module decides when a decision needs attention:
+  - `stuck`: undelivered for at least `APPROVAL_SIGNAL_STUCK_AFTER_SECONDS` (default 900 s);
+  - `repeated_failures`: at least `APPROVAL_SIGNAL_ATTENTION_ATTEMPTS` attempts (default 5);
+  - `workflow_unavailable`: the workflow or execution is gone.
+
+  Both settings are validated by zod. There is **no attempt cap**, so retries and backoff are unchanged. The default threshold is longer than the first five backoff delays (about 5 min), so normal retrying is not flagged.
+- **Visibility.**
+  - `GET /approvals/signal-deliveries` (`system:read`) lists undelivered decisions with a summary. It never returns step inputs, the reason or the comment.
+  - `/system/health` has a new component, `approval-signal-delivery`. It is `down` only while a decision needs attention, so the overall status becomes `degraded`. `/health` liveness and the `control-plane-worker` check are unchanged and separate.
+  - Pino events carry `approvalId`, `executionId`, `workflowId`, `stepId`, `attempt` and `error`:
+    - `approval_signal.delivered`
+    - `approval_signal.delivery_failed`
+    - `approval_signal.workflow_unavailable`
+    - `approval_signal.summary`, logged by the worker after each scan and rate-limited.
+- **Recovery.** `POST /approvals/:id/signal-delivery/retry` (`execution:approve`, CSRF):
+  - It claims the row exactly as the scan does (row lock with `SKIP LOCKED`, attempt counted).
+  - It answers `in_progress` if another attempt was claimed less than 15 s ago.
+  - It runs one attempt now and returns the real result: `delivered`, `not_needed`, `failed` with the error code, `in_progress`, or `not_eligible` (`NOT_DECIDED` / `ALREADY_DELIVERED`).
+  - It never writes decision fields.
+  - It writes two audit events: `approval.signal_retry_requested` and `approval.signal_retry_completed`.
+- **Workflow gone.**
+  - The decision is not changed, not marked delivered, and no new workflow is started.
+  - `approval.signal_undeliverable` is audited once each time the condition appears.
+  - Retries continue.
+  - Manual procedure: `docs/FAILURE_HANDLING.md` §8.
+- **Signal payload hardening.** The payload is now built field by field, so correlation data (workflowId, attempt) can never reach Temporal.
+
 ## Known issues and technical debt
 
 - The builder seeds its state once from the cached workflow; if the cache is stale when it opens, the first save is a (safe) 409 instead of showing the newer draft up front. Edits typed while "Load latest draft" is in flight are replaced by the loaded draft.
@@ -120,7 +163,7 @@ Now: ESLint 10 flat config (`eslint.config.mjs`; `recommended` + typescript-esli
 - PENDING approvals past `expiresAt` show as EXPIRED in reads before the interpreter expires them.
 - Audit `action` filter is exact match only.
 - Lint is syntax-level only (not type-aware): rules such as `no-floating-promises` are not enforced. `eslint-plugin-react-hooks` 7 brings Babel into the dev dependencies (React Compiler analysis); only its two classic hook rules are enabled.
-- Approval signal redelivery runs only inside the Control Plane Worker process. If that process is down, signals wait (the approval timer's record check still applies the decision, at the latest when the approval times out). Redelivery has no attempt limit or alert; `signal_attempts` and `signal_last_attempt_at` are visible only in the database (no metric, health check or dashboard yet).
+- Approval signal redelivery runs only inside the Control Plane Worker process. If that process is down, signals wait (the approval timer's record check still applies the decision, at the latest when the approval times out). Since L4.3 the backlog is visible (`approval-signal-delivery` health component, `GET /approvals/signal-deliveries`, worker summary logs), but nothing pushes an alert.
 - A decision whose execution is still marked WAITING_FOR_APPROVAL but whose Temporal workflow no longer exists (for example after the in-memory dev server restarted) fails every attempt with `EXECUTION_NOT_ACTIVE` and is retried every 5 min indefinitely; nothing marks it as given up.
 - When Temporal is down or slow, an execution resumes up to roughly 10 s (minimum age) + 15 s (scan interval) after Temporal is back, longer once the backoff has grown (up to 5 min between attempts). The approve / reject response itself no longer waits (L4.1).
 - After an approve / reject 200 the execution may still show WAITING_FOR_APPROVAL for a moment; clients must not read the 200 as "execution resumed".
