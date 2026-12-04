@@ -3,7 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Logger as PinoLogger } from 'nestjs-pino';
 import { CONTROL_PLANE_TASK_QUEUE } from '@forgeops/contracts';
-import type { AppConfig } from '../../common/config/config';
+import { temporalConnectionOptions, type AppConfig } from '../../common/config/config';
 import { ApprovalsService } from '../../modules/approvals/approvals.service';
 import { ExecutionReconciliationService } from '../../modules/execution/execution-reconciliation.service';
 import { ControlPlaneActivities, createActivityHandlers } from '../activities/control-plane.activities';
@@ -36,7 +36,7 @@ export async function runControlPlaneWorker(config: AppConfig): Promise<void> {
 
   let connection: NativeConnection | undefined;
   try {
-    connection = await NativeConnection.connect({ address: config.TEMPORAL_ADDRESS });
+    connection = await NativeConnection.connect(temporalConnectionOptions(config));
     const worker = await Worker.create({
       connection,
       namespace: config.TEMPORAL_NAMESPACE,

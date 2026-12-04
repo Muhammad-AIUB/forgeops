@@ -6,6 +6,8 @@ Resume from this file in later sessions. Plan: [`IMPLEMENTATION_PLAN.md`](IMPLEM
 
 Phases 0–6 done for the **local development** scope (2026-11-30). Production delivery is blocked by unresolved hosting under the $0 / no-VPS constraints, not by code.
 
+**2026-12-04 production-readiness pass:** PR #2 (L4.3–L4.5) CI green on all four jobs. ADR-023 operator path now applies the namespace-wide breaker (accepted). Temporal TLS / API key and API bind address made configurable. `apps/web/vercel.json`, [`DEPLOYMENT_ARCHITECTURE.md`](DEPLOYMENT_ARCHITECTURE.md), [`PRODUCTION_DEPLOYMENT.md`](PRODUCTION_DEPLOYMENT.md) and [`PRODUCTION_RUNBOOK.md`](PRODUCTION_RUNBOOK.md) added. Nothing is hosted: Temporal, the Control Plane Worker and the Worker Runtime have no $0 card-free host, and Vercel no longer builds the repository's Node.js 20 baseline (owner decision).
+
 ## Feature matrix
 
 Legend: ✅ implemented, tested and integrated in the local stack · 🟡 partial (see notes)

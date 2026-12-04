@@ -1,5 +1,7 @@
 # ForgeOps - Deployment Architecture
 
+> **Note (2026-12-04):** this is the original single-server draft behind ADR-013/015/016. It is kept because those ADRs are still recorded, but the owner's current direction (Vercel-first, no VPS, $0) is evaluated in [docs/DEPLOYMENT_ARCHITECTURE.md](docs/DEPLOYMENT_ARCHITECTURE.md). Neither is an accepted production design yet.
+
 ## 1. Deployment Strategy
 - Deployment Model: Self-hosted
 - Infrastructure: Single VPS / Server

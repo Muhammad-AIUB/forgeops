@@ -11,6 +11,11 @@ const booleanString = z
 const configSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  /**
+   * Interface the HTTP API binds to. Default loopback: the API is reached only through a reverse proxy on
+   * the same host. Set to 0.0.0.0 only on a platform that routes traffic to the container port.
+   */
+  HOST: z.string().min(1).default('127.0.0.1'),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   DATABASE_URL: z.string().min(1),
   DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(50).default(10),
@@ -21,6 +26,10 @@ const configSchema = z.object({
   LOGIN_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(5),
   TEMPORAL_ADDRESS: z.string().default('localhost:7233'),
   TEMPORAL_NAMESPACE: z.string().default('default'),
+  /** TLS to the Temporal frontend. Required for any Temporal service reached over a network (e.g. Temporal Cloud). */
+  TEMPORAL_TLS: booleanString.default(false),
+  /** Temporal Cloud API key (secret). Implies TLS. Never logged and never returned by any API. */
+  TEMPORAL_API_KEY: z.string().min(1).optional(),
   /** When false the API runs without Temporal (execution start returns 503). Used by API-only tests. */
   TEMPORAL_ENABLED: booleanString.default(true),
   WORKER_RUNTIME_URL: z.string().url().default('http://127.0.0.1:4100'),
@@ -60,4 +69,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error(`Invalid configuration: ${fields}`);
   }
   return parsed.data;
+}
+
+/**
+ * Temporal connection options shared by the API client and the Control Plane Worker. TLS is enabled when
+ * TEMPORAL_TLS is true or an API key is configured (an API key must never travel in plaintext).
+ */
+export function temporalConnectionOptions(config: Pick<AppConfig, 'TEMPORAL_ADDRESS' | 'TEMPORAL_TLS' | 'TEMPORAL_API_KEY'>): {
+  address: string;
+  tls?: true;
+  apiKey?: string;
+} {
+  const tls = config.TEMPORAL_TLS || config.TEMPORAL_API_KEY !== undefined;
+  return {
+    address: config.TEMPORAL_ADDRESS,
+    ...(tls ? { tls: true as const } : {}),
+    ...(config.TEMPORAL_API_KEY !== undefined ? { apiKey: config.TEMPORAL_API_KEY } : {}),
+  };
 }
