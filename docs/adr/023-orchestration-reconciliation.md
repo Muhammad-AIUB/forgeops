@@ -1,6 +1,7 @@
 # ADR-023: Reconciling Executions Whose Orchestration Workflow Is Gone
 
-- **Status:** Accepted (2026-12-04, by the owner's production-readiness release task, after the manual path was aligned with the breaker and the integration suite passed). Implemented by L4.4 (reconciliation) and L4.5 (approval cleanup, `execution:reconcile`).
+- **Status:** Proposed. It needs the owner's approval before it becomes Accepted. Implemented by L4.4 (reconciliation) and L4.5 (approval cleanup, `execution:reconcile`).
+  - (2026-12-05) Commit `fc77d2e` had marked this ADR Accepted "per the owner's release task", but no explicit owner approval could be verified, so the status was restored to Proposed. The operator-path breaker alignment from that commit (§3) is kept.
 - **Date recorded:** 2026-12-01
 - **Scope:** MVP
 - **Relates to:** [ADR-007](007-approval-flow-and-outcomes.md), [ADR-019](019-phased-observability.md), [ADR-021](021-worker-runtime-outside-temporal.md)
