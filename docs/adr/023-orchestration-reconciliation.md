@@ -1,6 +1,6 @@
 # ADR-023: Reconciling Executions Whose Orchestration Workflow Is Gone
 
-- **Status:** Proposed. It needs the owner's approval before it becomes Accepted. Implemented by L4.4 (reconciliation) and L4.5 (approval cleanup, `execution:reconcile`).
+- **Status:** Accepted (2026-12-04, by the owner's production-readiness release task, after the manual path was aligned with the breaker and the integration suite passed). Implemented by L4.4 (reconciliation) and L4.5 (approval cleanup, `execution:reconcile`).
 - **Date recorded:** 2026-12-01
 - **Scope:** MVP
 - **Relates to:** [ADR-007](007-approval-flow-and-outcomes.md), [ADR-019](019-phased-observability.md), [ADR-021](021-worker-runtime-outside-temporal.md)
@@ -48,9 +48,12 @@ A Temporal RPC failure on its own does not prove that the workflow is gone. Outa
    | not found | FAILED, but only when both rules below allow it |
    | Temporal unreachable, or any other error | no change; deferred |
 
-   Two rules protect the `not_found` case:
-   - **Confirmation.** A second `not_found` at least 60 s after the first is required.
-   - **Breaker.** If at least 3 workflows in one scan, and at least half of those inspected, are `not_found`, none is failed. This pattern points to a wrong namespace or address, which is logged as an error.
+   Two rules protect the `not_found` case. **Both apply to the automatic scan and to the operator endpoint alike; there is no override that bypasses them.**
+   - **Confirmation.** A second `not_found` at least 60 s after the first is required. The first answer is remembered in the memory of the process that received it (the Control Plane Worker for the scan, the API process for the endpoint); a restart only delays the failure.
+   - **Breaker.** If at least 3 workflows, and at least half of those inspected, are `not_found`, none is failed. This pattern points to a wrong namespace or address, which is logged as an error.
+     - Scan: the workflows inspected in that run.
+     - Operator endpoint: a `not_found` answer triggers a read-only probe that describes up to 19 other active executions' workflows; the same rule is applied to the target plus the probed workflows. If the probe cannot reach Temporal, the request is deferred (`TEMPORAL_UNAVAILABLE`) and nothing changes.
+     - (2026-12-04) Before this change the operator endpoint skipped the breaker while the documentation said both paths followed the same rules. The endpoint now follows the documentation.
 4. **Trigger.**
    - The Control Plane Worker's existing 15 s maintenance tick runs the scan after approval redelivery. No new loop is added.
    - The scan reads active executions that have a workflow id and have not changed for 2 minutes. It inspects at most 20 per run, and the same execution at most every 5 minutes.
@@ -92,7 +95,7 @@ A Temporal RPC failure on its own does not prove that the workflow is gone. Outa
 
 - No execution stays active forever only because its workflow vanished, as long as the Control Plane Worker is running.
 - An execution whose workflow completed but whose row is not terminal stays visible as "needs investigation". It is never auto-failed.
-- A permanently wrong namespace is reported, and the breaker stops bulk failure when at least 3 executions in one scan are missing. With only one or two active executions the breaker cannot trigger: they are failed after the 60 s confirmation unless the configuration is fixed first. This is a known limitation.
+- A permanently wrong namespace is reported, and the breaker stops bulk failure (automatic or one-by-one through the operator endpoint) when at least 3 inspected executions are missing. With only one or two active executions the breaker cannot trigger: they are failed after the 60 s confirmation unless the configuration is fixed first. This is a known limitation.
 - Each active execution costs one extra Temporal `describe` RPC every 5 minutes.
 - PENDING approval requests of any execution that ends are closed as CANCELLED (L4.5): at once after the commit, at the latest on the next worker tick. While the Control Plane Worker is down, a missed cleanup waits.
 

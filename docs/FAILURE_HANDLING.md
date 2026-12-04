@@ -256,7 +256,7 @@ ForgeOps then does the following:
 - Thresholds are per process (environment). The API and the Control Plane
   Worker should use the same values.
 
-## 9. Orchestration Reconciliation (L4.4, ADR-023, proposed)
+## 9. Orchestration Reconciliation (L4.4, ADR-023)
 
 ### Why an execution can become orphaned
 
@@ -285,7 +285,7 @@ Only Temporal's own answer counts; an RPC error is never treated as loss.
 | cancelled, execution CANCELLING | CANCELLED (normal cancellation semantics) |
 | cancelled, no ForgeOps cancel | FAILED |
 | not found, confirmed by a second check ≥ 60 s later | FAILED |
-| not found for ≥ 3 executions and ≥ half of one scan | unchanged: suspected wrong namespace or address (error log) |
+| not found for ≥ 3 executions and ≥ half of those inspected (one scan, or the operator endpoint's read-only probe of other active workflows) | unchanged: suspected wrong namespace or address (error log) |
 | completed, but execution not terminal | unchanged: deferred, needs investigation |
 | continued-as-new / unknown | unchanged: deferred, needs investigation |
 | unreachable / deadline / any error | unchanged: deferred, retried next run |
