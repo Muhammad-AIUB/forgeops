@@ -36,8 +36,9 @@ No variables. The SPA calls the API with relative `/api/v1/...` URLs, so it need
 | `TEMPORAL_TLS` | TLS to Temporal | Yes for any networked Temporal | Run | `true` | API, CPW |
 | `TEMPORAL_API_KEY` | Temporal Cloud API key; implies TLS | If using API keys | Run, **Secret** | — | API, CPW |
 | `WORKER_RUNTIME_URL` | Worker Runtime base URL (TLS + private network off localhost, ADR-021 §4.1) | Yes | Run | `https://worker-runtime.internal` | CPW |
-| `DISPATCH_PRIVATE_KEY_PATH` | Ed25519 job-signing private key file | Yes | Run, **Secret file** | `/run/secrets/control-plane-ed25519.pem` | CPW |
-| `WORKER_RUNTIME_PUBLIC_KEY_PATH` | Verifies Worker Runtime results | Yes | Run | `/run/secrets/worker-runtime-ed25519.pub.pem` | CPW |
+| `DISPATCH_PRIVATE_KEY_PATH` | Ed25519 job-signing private key file | Yes (no default in production; checked at start-up) | Run, **Secret file** | `/run/secrets/control-plane-ed25519.pem` | CPW |
+| `WORKER_RUNTIME_PUBLIC_KEY_PATH` | Verifies Worker Runtime results | Yes (no default in production; checked at start-up) | Run | `/run/secrets/worker-runtime-ed25519.pub.pem` | CPW |
+| `WORKER_RUNTIME_PREVIOUS_PUBLIC_KEY_PATH` | Previous Worker Runtime key, during a rotation only | No | Run | `/run/secrets/worker-runtime-ed25519.prev.pub.pem` | CPW |
 | `APPROVAL_TIMEOUT_SECONDS` | Approval wait | No (86400) | Run | `86400` | API, CPW |
 | `APPROVAL_SIGNAL_STUCK_AFTER_SECONDS` / `APPROVAL_SIGNAL_ATTENTION_ATTEMPTS` | Delivery attention thresholds | No (900 / 5) | Run | `900` / `5` | API, CPW |
 | `APP_VERSION`, `GIT_COMMIT` | Shown by `/system/info` | No | Run | `0.1.0`, commit SHA | API |
@@ -49,11 +50,19 @@ No variables. The SPA calls the API with relative `/api/v1/...` URLs, so it need
 
 | Name | Purpose | Req. | Class |
 |---|---|---|---|
+| `NODE_ENV` | `production` enables the fail-closed checks below | Yes | Run |
 | `WORKER_RUNTIME_PORT` | Listen port (binds `127.0.0.1` only today) | No (4100) | Run |
-| `CONTROL_PLANE_PUBLIC_KEY_PATH` | Verifies signed jobs | Yes | Run |
-| `WORKER_RUNTIME_PRIVATE_KEY_PATH` | Signs results | Yes | Run, **Secret file** |
+| `CONTROL_PLANE_PUBLIC_KEY_PATH` | Verifies signed jobs | Yes (no default in production) | Run |
+| `CONTROL_PLANE_PREVIOUS_PUBLIC_KEY_PATH` | Previous Control Plane key, during a rotation only | No | Run |
+| `WORKER_RUNTIME_PRIVATE_KEY_PATH` | Signs results | Yes (no default in production) | Run, **Secret file** |
 
-The Worker Runtime must receive **no other variable**: no `DATABASE_URL`, no Temporal setting, no API credential (ADR-021). Give it its own project/service and secret scope.
+The Worker Runtime must receive **no other variable**: no `DATABASE_URL`, no Temporal setting, no API credential (ADR-021). Give it its own project/service and secret scope. Enforced in code (security assessment F-04, F-05):
+
+- Start it with `npm run start -w @forgeops/worker-runtime` (minimal environment + Node.js permission model). In production it refuses to start without those restrictions.
+- It refuses to start, in every mode, if `DATABASE_*`, `TEMPORAL_*`, `DISPATCH_*`, `BOOTSTRAP_*`, `POSTGRES_*`, libpq `PG*` credentials or `SESSION_SECRET` are present.
+- It refuses one key pair for both directions.
+- It listens about 10 s after start (restart fence, ADR-025 Proposed). Run **exactly one** instance: the runtime refuses a second instance on the same host or container (lock on loopback port 4101), but it cannot see other hosts or replicas, so the platform must be configured for one replica.
+- The permission model is not a sandbox: production still needs a dedicated OS user or container and egress filtering (assessment R-01, R-02).
 
 ### Secret generation rules
 - Generate production keys with `npm run keys:generate` on a trusted machine **into a directory outside the repository**, upload them to the host's secret store, then delete the local copies. Never reuse the development `.secrets/` keys.

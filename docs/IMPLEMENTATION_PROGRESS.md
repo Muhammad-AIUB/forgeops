@@ -225,6 +225,20 @@ Files: `execution-reconciliation.service.ts` (new), `execution-control.service.t
 - A new test covers the terminal case: the request becomes CANCELLED, and a decision gets 409 `APPROVAL_ALREADY_DECIDED`.
 - The L4.4 assertion "PENDING stays PENDING" now expects CANCELLED.
 
+## ADR-021 security audit and dispatch hardening (2026-12-04; ADR-025 Proposed)
+
+Assessment: `docs/security/ADR-021-SECURITY-ASSESSMENT.md` (threat model, findings F-01…F-09, remaining risks R-01…R-08, production checklist).
+
+- F-01 canonical JSON now covers `__proto__` keys (signature coverage).
+- F-02 restart fence: jobs issued before the Worker Runtime started are refused (`503 JOB_PREDATES_RUNTIME`, transient); the runtime listens ~10 s after start.
+- F-03 production never uses `.secrets/` default key paths; the Control Plane Worker validates keys before polling Temporal.
+- F-04/F-05 Worker Runtime started with a minimal environment under the Node.js permission model; refuses control-plane credentials; production refuses to start unrestricted.
+- F-06 key rotation with one previous public key per direction; F-07 one key pair for both directions refused.
+- F-08 10 s request-body deadline and 64-connection cap on the Worker Runtime; F-09 production requires https for a non-loopback Worker Runtime URL.
+- Not solved (infrastructure): OS/container isolation, egress filtering, TLS front end, key-management service.
+
+Independent re-review (2026-12-05, assessment §11–§12): fixed a High link escape in the restricted launch (workspace links in the repository `node_modules` let the runtime read `apps/api/.env`); the restriction check now requires `fs.read` and `inspector` to be denied; a host-local single-instance lock (loopback port 4101); `canonicalJson` refuses non-JSON objects; `WORKER_RUNTIME_URL` without credentials and no disabled TLS verification in production. Added real-PostgreSQL tests for conflicting concurrent results, late and cross-execution results and the unique index.
+
 ## Known issues and technical debt
 
 - The builder seeds its state once from the cached workflow; if the cache is stale when it opens, the first save is a (safe) 409 instead of showing the newer draft up front. Edits typed while "Load latest draft" is in flight are replaced by the loaded draft.
@@ -232,7 +246,7 @@ Files: `execution-reconciliation.service.ts` (new), `execution-control.service.t
 - Web bundle is a single 640 kB chunk (no route-level code splitting yet).
 - E2E runs leave their `e2e-` / `e2e-ui-` data in the local database (nothing is deleted). The per-account login limit (10 per 15 min) can trip if the smoke script and the browser suite run back to back as the same Owner.
 - One logical attempt per step; operator-started new attempts after a failure are not implemented (ADR-021 open point 8).
-- Worker Runtime replay cache is in memory; dispatch keys are local-development keys (ADR-021 open points 1–2).
+- Worker Runtime replay cache is in memory and per process; a restart fence keeps it complete across restarts (ADR-025 Proposed), but only one runtime instance is supported. Dispatch keys are files; no key-management service (ADR-021 open point 1).
 - PENDING approvals past `expiresAt` show as EXPIRED in reads before the interpreter expires them.
 - Audit `action` filter is exact match only.
 - Lint is syntax-level only (not type-aware): rules such as `no-floating-promises` are not enforced. `eslint-plugin-react-hooks` 7 brings Babel into the dev dependencies (React Compiler analysis); only its two classic hook rules are enabled.
@@ -251,8 +265,8 @@ Files: `execution-reconciliation.service.ts` (new), `execution-control.service.t
 ## Unresolved architecture decisions (owner)
 
 1. Production hosting of the API, Control Plane Worker, Worker Runtime and Temporal under $0 / no VPS (spike plan Q2).
-2. Worker Runtime isolation mechanism (security review M4; ADR-021 open points 5–7).
-3. Final dispatch authentication, key management, job TTL, replay persistence and payload limits (ADR-021 §7).
+2. Worker Runtime isolation mechanism beyond the Node.js permission model (security review M4; ADR-021 open points 5–7; assessment R-01, R-02).
+3. Final dispatch authentication, key management, job TTL and payload limits (ADR-021 §7); approval of ADR-025 (restart fence, key rotation, restricted launch).
 4. Production approval timeout (ADR-007).
 
 ## Next exact tasks

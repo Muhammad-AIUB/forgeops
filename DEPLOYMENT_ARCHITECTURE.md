@@ -42,6 +42,9 @@ Kubernetes is intentionally excluded from the MVP to avoid unnecessary operation
 
 ## 9. Security Considerations
 
+> Note (2026-12-04): Worker Runtime isolation requirements from the ADR-021 security assessment (dedicated OS user or container, egress filtering, TLS on a private network, one instance) are listed in `docs/security/ADR-021-SECURITY-ASSESSMENT.md` §6–§9. This file's single-server design remains under review.
+
+
 
 ## 10. MVP Deployment Strategy
 

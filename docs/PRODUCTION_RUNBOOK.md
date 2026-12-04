@@ -73,6 +73,21 @@ Key events:
 
 ## 10. Bad configuration and security incidents
 
+### Dispatch key rotation (ADR-025 Proposed; assessment F-06)
+
+Rotate one direction at a time; jobs live at most about 65 s.
+
+1. Control Plane signing key: generate a new Ed25519 pair. On the Worker Runtime set `CONTROL_PLANE_PUBLIC_KEY_PATH` to the new public key and `CONTROL_PLANE_PREVIOUS_PUBLIC_KEY_PATH` to the old one; restart it. Then switch `DISPATCH_PRIVATE_KEY_PATH` on the Control Plane Worker to the new private key; restart it. After two minutes remove `CONTROL_PLANE_PREVIOUS_PUBLIC_KEY_PATH` and restart the runtime (this revokes the old key).
+2. Worker Runtime result key: set `WORKER_RUNTIME_PUBLIC_KEY_PATH` (new) and `WORKER_RUNTIME_PREVIOUS_PUBLIC_KEY_PATH` (old) on the Control Plane Worker; restart it. Switch `WORKER_RUNTIME_PRIVATE_KEY_PATH` on the runtime; restart it. Then remove `WORKER_RUNTIME_PREVIOUS_PUBLIC_KEY_PATH` and restart the Control Plane Worker (this revokes the old key; the old runtime process is gone, so no result signed with the old key can still arrive).
+3. Confirm the key ids in both start-up logs (`Dispatch keys loaded …`, `Worker Runtime starting … control-plane keys …`). Key ids are not secret.
+4. On suspected compromise of a private key, skip the overlap (no previous key) and switch with dispatch paused: stop the Control Plane Worker first, so no job is signed or verified during the switch (pending activities wait in Temporal; none of them has a schedule-to-start timeout); install the new key files on both sides; start the Worker Runtime, then the Control Plane Worker. Do **not** replace the keys while both are running: a mismatch is not retried (`401 INVALID_SIGNATURE` fails the step permanently; an untrusted result fails it after the activity ran — see below). A step that was in flight when the Control Plane Worker stopped may fail or run again (at-least-once) and may need a re-run.
+
+Order matters. A Worker Runtime that does not trust the key a job was signed with answers `401 INVALID_SIGNATURE`, which the Control Plane Worker treats as **permanent**: the step fails and is not retried. A Control Plane Worker that does not trust the key a result was signed with records a `dispatch.invalid_result` security event and fails the step **after the activity ran**. So always add the new public key on the verifying side (and restart it) before switching the signing side. If either error appears during a rotation, the order was wrong: restore the previous configuration, then repeat the steps in order.
+
+Only **one** Worker Runtime instance may run (replay protection is per process, assessment R-03). The runtime takes a host-local lock (loopback TCP port 4101) and refuses to start if it is held; this does not detect instances on other hosts or in other containers, so the platform must run exactly one replica. A start refused with "holds the instance lock" means another instance (or another program on port 4101) is running.
+
+`JOB_PREDATES_RUNTIME` (503) after a Worker Runtime restart is expected and transient. `dispatch.invalid_result` audit events are security events: investigate before retrying.
+
 - Bad configuration: revert the variable in the platform's secret store and redeploy; the process refuses to start on invalid values, which is the intended safety net.
 - Suspected secret leak or compromise:
   1. Rotate the affected secret immediately (database password, Temporal API key, signing keys — regenerate both key pairs together and redeploy both workers).

@@ -77,6 +77,8 @@ temporal server start-dev
 npm run start -w @forgeops/worker-runtime
 ```
 
+This starts the Worker Runtime with a minimal environment under the Node.js permission model and listens about 10 s after start (restart fence). It refuses to start if `DATABASE_URL`, `TEMPORAL_*` or other control-plane settings reach it directly; `npm run start:unrestricted -w @forgeops/worker-runtime` runs it without the permission model for debugging only (refused in production). Only one Worker Runtime can run per machine: it holds loopback port 4101 as an instance lock and a second start is refused. See `docs/security/ADR-021-SECURITY-ASSESSMENT.md`.
+
 ```powershell
 npm run start:control-plane-worker -w @forgeops/api
 ```
