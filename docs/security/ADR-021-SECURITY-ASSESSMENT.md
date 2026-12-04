@@ -1,7 +1,7 @@
 # ADR-021 Security Assessment — Execution Trust Boundary
 
 - **Date:** 2026-12-04
-- **Branch / base commit:** `chore/production-deployment-readiness`. Assessed on `4f615d0` plus the then-uncommitted working tree; those changes were later committed locally as `86b93d3` (code) and `446686f` (documentation). Not pushed; CI has not run on these commits. The post-commit review fixes (§13) are committed locally in the two commits that follow `446686f`; not pushed.
+- **Branch / base commit:** `chore/production-deployment-readiness`. Assessed on `4f615d0` plus the then-uncommitted working tree; those changes were later committed locally as `86b93d3` (code) and `446686f` (documentation). Not pushed; CI has not run on these commits. The post-commit review fixes (§13) are committed locally in the two commits that follow `446686f`; not pushed. The independent-review follow-up (§14, Medium-1 and its hang gap) is committed locally as `ccad011` (code and tests), with its documentation in the commit that follows it; not pushed.
 - **Runtime:** Node.js 24.23.0 (ADR-024)
 - **Status:** Assessment of the current implementation, independently re-reviewed on 2026-12-05 (§11, §12). ForgeOps is **not** production-ready; see §10.
 - **Related:** ADR-021, ADR-025 (Proposed, written with this assessment), `docs/WORKER_SECURITY_MODEL.md`, `docs/FAILURE_HANDLING.md`
@@ -142,7 +142,7 @@ No per-job temporary workspace was added: no activity uses the filesystem, and a
 |---|---|---|---|
 | Unbounded execution | Registry timeout + HTTP timeout + Temporal start-to-close + heartbeat | — | Low |
 | Queue exhaustion / concurrency | 32 jobs, 503 `BUSY` (retryable) | No global rate limit per execution | Low |
-| Excessive retries | Registry `maximumAttempts` (≤ 3) bounds tries that may run the activity; "not ready" tries (job not run) up to 6, at most 10 (§13, C-1); rejected jobs never retried | A Temporal-detected timeout (Control Plane Worker crash) is retried up to the plan's try limit | Low |
+| Excessive retries | Registry `maximumAttempts` (≤ 3) bounds the errors the dispatch activity raises after the job may have run, including a failure to record a verified result (§14, Medium-1); "not ready" tries (job not run) up to 6, at most 10 (§13, C-1); rejected jobs never retried | A Temporal-detected timeout (Control Plane Worker crash) is retried up to the plan's try limit; `EHOSTUNREACH`/`ENETUNREACH` after delivery count as "not ready" (§14, Low-1); on plain http, an unsigned `503 BUSY` from the path counts as "not ready" (§14, Low-2) | Low |
 | Malformed requests | Every check returns a stable code; handler errors caught; process does not crash (tests) | — | Low |
 | Slow-body connection hold | **F-08 (fixed)**: 10 s body deadline → 408, `maxConnections` 64 | — | Low |
 | Worker crash loops | — | Process supervision belongs to the host (R-06) | Medium (Infra) |
@@ -352,6 +352,8 @@ ADR-025 stays **Proposed**. The fixes below are committed locally in the two com
 
 **Residual (C-1).** A try that Temporal itself times out (Control Plane Worker crash or lost Temporal connection, heartbeat timeout 30 s) is retried up to the plan's try limit, because the activity cannot see why the previous try ended. Such a try may have run the activity, so in that rare case a step can run up to 6 times instead of 3. Delivery stays at-least-once and recording exactly-once; exactly-once execution is not claimed.
 
+*Later correction (§14):* the C-1 row above says "may have run" failures and failed outcomes end the step at the Registry limit "as before". That was true for transport failures and failed outcomes, but not for a failure to record a verified result, to write the invalid-result audit event, or to check the result: as committed in C-1 those were retried up to the plan's try limit (6). This residual was therefore incomplete. §14 fixes it; this section is kept as written.
+
 ### 13.1 Validation (local, Node.js 24.23.0, 2026-12-05)
 
 | Check | Result |
@@ -363,3 +365,66 @@ ADR-025 stays **Proposed**. The fixes below are committed locally in the two com
 | Full-stack smoke and Playwright E2E | **not run**: both read `apps/api/.env` (CI writes it; locally that would overwrite the owner's file) and write `e2e-` data to the local database. CI runs them on push. |
 
 Production readiness is unchanged by this review: see §10 and §12.1. ForgeOps is **not** production-ready.
+
+## 14. Independent review of the C-1/C-2/C-3 commits (2026-12-05)
+
+An independent read-only review of the two commits that follow `446686f` found nothing Critical or High. Medium-1 and its hang gap are fixed in `ccad011` (**committed locally, not pushed**); Low-3 is partly closed; Medium-2, Low-1 and Low-2 are open. ADR-025 stays **Proposed**.
+
+| Id | Severity | Finding | Status |
+|---|---|---|---|
+| Medium-1 | Medium (safety: repeated execution) | After a verified result, an infrastructure error while recording it (`recordStepResult`), while writing the `dispatch.invalid_result` audit event, or an unexpected error while checking the result was a plain retryable error. C-1 had raised the plan's Temporal try limit to 6, so such a step could run its job up to 6 times instead of the Registry's 3 (2 for `release.simulated-deploy`). The code comment, the C-1 commit message and `FAILURE_HANDLING.md` claimed only "not ready" tries could pass the Registry limit. | **Fixed (`ccad011`, not pushed).** `control-plane.activities.ts`: once the Worker Runtime answered (200, or a result too large to read), the try is a `MayHaveRunTry`; `guard` throws its infrastructure error non-retryable (`INFRASTRUCTURE`, `recordStepResult failed on try N; the job may have run, so it is not retried beyond try N`) when the try number has reached the Registry limit; an audit failure for an invalid result ends the step as non-retryable `INVALID_RESULT` at the limit; an unexpected error while checking the result is classified "may have run". Classification is structural (which code path, which try), never by message text. 4xx and `EXECUTION_CANCELLING` answers are unchanged. |
+| Medium-2 | Medium (availability) | The run limit is compared with Temporal's try number, which "not ready" tries also use: after a restart that took tries 1–2, a job that runs and fails on try 3 gets no retry. | **Open.** Safe direction (fewer runs). Fixing it needs a count of tries that may have run kept outside Temporal's try number (for example in heartbeat details); not in scope. Documented in `FAILURE_HANDLING.md` §2.1 and covered by a test that pins the current behaviour. |
+| Low-1 | Low | `EHOSTUNREACH` and `ENETUNREACH` can be reported on an established connection, so a job that was delivered may be retried as "not ready" up to the try limit. | **Open.** Documented. |
+| Low-2 | Low / Informational with https | 503 answers are unsigned; on plain http something on the path could answer `503 BUSY` after forwarding a job and gain retries up to the try limit. | **Open.** Documented. |
+| Medium-1 hang gap | Medium (safety: repeated execution) | Found by the final review of the Medium-1 fix. Heartbeats stopped once the request ended and the database writes after it had no time limit (no statement, lock or query timeout). A write that hung for more than 30 s (lock wait, stalled connection, network partition) therefore ended through Temporal's heartbeat timeout, which is retried up to the plan's 6 tries, past the Registry limit. The runbook wrongly said a database outage stayed within the Registry limit. | **Fixed (`ccad011`, not pushed).** Heartbeats now run until the try ends (`dispatchStep` → `sendAndRecord`). `common/database/bounded-transaction.ts`: each write after the request (`recordStepResult`, `appendLog`, `AuditService.recordBounded`) runs in one transaction on its own pool client with `SET LOCAL` `statement_timeout` 4 s, `lock_timeout` 2 s, `idle_in_transaction_session_timeout` 10 s, behind the pool's existing 5 s connect timeout and an 8 s hard deadline; at the deadline the client is released with an error, so the pool destroys the connection (the client sends no further statement and nothing continues on a reused connection; the timeout does not prove a rollback: a `COMMIT` sent before the deadline can still complete on the server, a running statement continues until its statement or lock timeout, and after a network interruption the server rolls back only at its idle-in-transaction timeout; first-wins recording keeps a committed result on retry), and a client acquired too late is handed back unused. The activity adds its own 9 s deadline per write and a 2 s limit on the CANCELLING check; a timeout is an infrastructure error after the job may have run, so the Registry limit applies (`recordStepResult timed out on try N; ...`). The limits fit in the start-to-close margin left after the HTTP timeout (unit-tested). No shared or global database setting changed. |
+| Low-3 | Low (tests) | No test for `503 BUSY`; no test for the Medium-1 paths; one C-1 unit test passes without the fix; `freePort()`/`closedPort()` release a port before use (rare flake). | **Partly closed:** `BUSY` and every Medium-1 path are now tested (unit and real Temporal), and a 503 with another code is shown not to be treated as `BUSY`. The PostgreSQL rollback test now writes the audit row before failing and proves it is rolled back; a try above the Registry limit is tested (a `>=` → `===` mutation is caught). The weak C-1 unit test and the port race remain. |
+
+**Persistence semantics (checked for Medium-1).** `recordStepResult` is one PostgreSQL transaction holding the execution row lock: result row, step status, result logs and, for a conflicting duplicate, the `execution.step_result_conflict` audit event commit together or not at all. A failed recording stores nothing, so its retry starts clean (real-PostgreSQL tests). If the commit succeeded but its acknowledgement was lost, the retry runs the job again (within the Registry limit now) and Execution keeps the first result: an identical result is a duplicate, a different one is not applied and is audited. If that last case happens on the final allowed try, the execution is failed although the step's result was stored; this was already possible before C-1 on the last try.
+
+**Tests added (fail without the fix where marked †).**
+
+- `dispatch.test.ts`: verified success whose recording fails, for `core.checksum` (limit 3)† and `release.simulated-deploy` (limit 2)†; failed outcome whose final recording fails†; recording rejected while CANCELLING; duplicate recording returned as a duplicate; forged and oversized results whose audit write fails†; unexpected error while checking a result†; a pre-C-1 plan†; `503 BUSY` beyond the Registry limit; 503 with another, missing or unsanitary code is "may have run".
+- `dispatch-restart.int.test.ts` (real Temporal retry policy, real dispatch activity, real sockets and signatures): recording always fails → `core.checksum` runs 3 times, not 6†; `release.simulated-deploy` 2 times, not 6†; a recording failure that clears is retried within the limit and recorded once; `503 BUSY` three times, then success on try 4; Medium-2 pinned (runtime down for tries 1–2, the run on try 3 is not retried)†.
+- `execution-control.int.test.ts` (real PostgreSQL): a recording whose transaction fails part-way stores nothing and the retry records once; a conflicting duplicate whose transaction fails *after* its audit row was written (visible inside the transaction) is rolled back entirely and audited once on retry. These document existing behaviour and pass without the fix.
+
+Hang gap (tests added with its fix):
+
+- `dispatch.test.ts` (fake timers): heartbeats continue while a recording hangs and stop when it times out; a hung recording is retried below the limit and final at it, for limits 3 and 2; a hung invalid-result audit write ends as `INVALID_RESULT` at the limit; hung step-log write and CANCELLING check are bounded; a write that finishes just before the deadline is unaffected; a recording failure on a try above the Registry limit is final; timing budget (module bounds < activity deadline; deadline + status check < start-to-close margin).
+- `dispatch-restart.int.test.ts` (real Temporal): a recording that never answers → `core.checksum` runs 3 times and `release.simulated-deploy` 2 times, not 6; BUSY ×3 then the job runs on try 4 and its recording fails → no try 5.
+- `bounded-transaction.int.test.ts` (real PostgreSQL): normal commit and client reuse; `SET LOCAL` does not leak into the pool; `statement_timeout` cancels a long statement (nothing committed); `lock_timeout` ends a lock wait; a client that stalls mid-transaction is cut off at the deadline, its backend disconnects, the insert is rolled back and the connection is not reused; waiting for a pool client is bounded and a late client is handed back unused.
+- `execution-control.int.test.ts`: `recordStepResult` and `appendLog` blocked on the execution row lock end with `lock_timeout` within the bounds, store nothing, and the retry records once.
+
+Mutation checks (activity file swapped temporarily, then restored and verified by SHA-256): changing the limit check to `>` fails 10 unit and 5 real-Temporal tests; to `===` fails 1 and 1; the Medium-1 version without the hang fix fails 6 unit and 2 real-Temporal hang tests.
+
+### 14.1 Validation after the persistence-hang fix (local, Windows, Node.js 24.23.0, 2026-12-05, code as committed in `ccad011`)
+
+This is the current validation of the code and tests committed as `ccad011`: both the Medium-1 fix and its hang-gap (persistence hang) fix, with all the tests listed in §14. It ran on the working tree before that commit; the committed code is the code that was validated. It was run in a fresh session after the fix was complete.
+
+- **Environment:** Windows 11, Node.js 24.23.0, npm 11.21.3 (local machine, not CI).
+- **Integration services:** Testcontainers PostgreSQL 16 (`postgres:16-alpine`, a throwaway container) and an ephemeral, in-memory Temporal dev server started by Temporal CLI 1.10.1. Neither touches a shared or persistent database.
+
+| Check | Command | Result |
+|---|---|---|
+| Lint | `npm run lint` | exit 0 |
+| Typecheck | `npm run typecheck` | exit 0 |
+| Build | `npm run build` | exit 0 |
+| Web E2E typecheck | `npm run typecheck:e2e -w @forgeops/web` | exit 0 |
+| Contracts tests | `npm run test -w @forgeops/contracts` | exit 0; 1 file, 26 passed |
+| Worker Runtime tests | `npm run test -w @forgeops/worker-runtime` | exit 0; 3 files, 79 passed |
+| Web tests | `npm run test -w @forgeops/web` | exit 0; 8 files, 60 passed |
+| API unit tests | `npm run test:unit -w @forgeops/api` | exit 0; 15 files, 200 passed (178 at §13.1) |
+| API integration tests | `npm run test:integration -w @forgeops/api` | exit 0; 18 files, 309 passed (17 files, 290 at §13.1; the new file is `bounded-transaction.int.test.ts`) |
+
+Every executed test passed; no test was skipped.
+
+**Not run, or not counted, in this validation:**
+
+- Full-stack smoke test: **not run**.
+- Playwright E2E: **not run**. Both were excluded because the local `apps/api/.env` targets the owner's persistent ForgeOps database (both write `e2e-` data there and delete nothing), and the local application stack was not running.
+- Linux CI: has **not** run against these changes (`ccad011` is committed locally, not pushed).
+- Mutation checks (§14) and the check that the new tests fail against the code before the fix were **not rerun** in this validation session. Their results above and below come from earlier in the review.
+- An earlier integration run on this working tree lost its session before it finished; its result is unknown and it is **not** counted as validation evidence.
+
+*Historical (superseded):* an earlier version of this table was recorded after the Medium-1 fix but **before** the hang-gap fix and its tests. It reported API unit 15 files, 191 passed, and API integration 17 files, 298 passed, and that the new Medium-1 tests fail against the `HEAD` version of `control-plane.activities.ts` (7 unit and 3 real-Temporal tests, for example tries `[1, 2, 3, 4, 5, 6]` instead of `[1, 2, 3]`). Those counts are not the current result.
+
+The open findings in the §14 table are unchanged: Medium-2, Low-1, Low-2 and part of Low-3 remain open. ADR-025 stays **Proposed**. Production readiness is unchanged: ForgeOps is **not** production-ready.
