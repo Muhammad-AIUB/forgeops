@@ -10,7 +10,7 @@ import {
   type ExecutionSnapshot,
   type OrchestrationWorkflowState,
 } from '@forgeops/contracts';
-import { APP_CONFIG, type AppConfig } from '../../../common/config/config';
+import { APP_CONFIG, temporalConnectionOptions, type AppConfig } from '../../../common/config/config';
 import { AppError } from '../../../common/errors/app-error';
 import { TemporalGateway, type ApprovalDecisionSignal } from './temporal-gateway';
 
@@ -191,7 +191,7 @@ export class TemporalClientGateway extends TemporalGateway implements OnApplicat
   private connect(): Promise<{ client: Client; connection: Connection }> {
     if (!this.enabled) return Promise.reject(unavailable());
     this.clientPromise ??= (async () => {
-      const connection = await Connection.connect({ address: this.config.TEMPORAL_ADDRESS, connectTimeout: CONNECT_TIMEOUT_MS });
+      const connection = await Connection.connect({ ...temporalConnectionOptions(this.config), connectTimeout: CONNECT_TIMEOUT_MS });
       return { connection, client: new Client({ connection, namespace: this.config.TEMPORAL_NAMESPACE }) };
     })();
     return this.clientPromise.catch((err: unknown) => {
