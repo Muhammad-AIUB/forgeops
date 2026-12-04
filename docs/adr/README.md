@@ -39,7 +39,7 @@ The decisions recorded here (D1–D10, F1–F14) were approved by the project ow
 | [021](021-worker-runtime-outside-temporal.md) | Worker Runtime outside Temporal, with authenticated job dispatch from a trusted Control Plane Worker | P3-I | MVP (dispatch protocol details not yet approved) |
 | [022](022-projects-and-notifications-modules.md) | Projects and Notifications modules *(amends 002)* | P4-A | MVP |
 | [023](023-orchestration-reconciliation.md) | Reconciling executions whose orchestration workflow is gone | L4.4 | MVP |
-| [024](024-nodejs-24-runtime.md) | Node.js 24 runtime *(Proposed)* | Production deployment | MVP |
+| [024](024-nodejs-24-runtime.md) | Node.js 24 runtime | Production deployment | MVP |
 
 ## Decision traceability
 
