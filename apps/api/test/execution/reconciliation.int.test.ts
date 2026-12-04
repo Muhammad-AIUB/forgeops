@@ -306,6 +306,54 @@ describe('Orchestration reconciliation (ADR-023)', () => {
       expect((await auditActions(ctx.pool, executionId)).filter((a) => a.action === 'execution.reconciliation_deferred')).toHaveLength(1);
     });
 
+    it('an operator request is held by the same breaker: no manual bypass of the misconfiguration rule', async () => {
+      const others = [await waitingExecution(), await waitingExecution()];
+      for (const e of [executionId, ...others.map((o) => o.executionId)]) gateway.workflowStates.set(e, 'not_found');
+      const source = { source: 'operator' as const };
+      // Even with the confirmation window satisfied, the breaker holds for the operator path.
+      expect(await reconciliation.reconcileExecution(executionId, source, { notFoundConfirmMs: 0 })).toMatchObject({
+        outcome: 'deferred',
+        deferReason: 'SUSPECTED_MISCONFIGURATION',
+        manualInterventionRequired: true,
+      });
+      expect(await reconciliation.reconcileExecution(executionId, source, { notFoundConfirmMs: 0 })).toMatchObject({ deferReason: 'SUSPECTED_MISCONFIGURATION' });
+      const { rows } = await ctx.pool.query(`select count(*)::int as n from executions where status = 'WAITING_FOR_APPROVAL'`);
+      expect(rows[0].n).toBe(3);
+      // The probe only describes the other workflows; it never changes them.
+      expect(gateway.describes).toEqual(expect.arrayContaining(others.map((o) => o.executionId)));
+    });
+
+    it('an operator request fails a lone missing workflow after confirmation when other workflows are healthy', async () => {
+      const others = [await waitingExecution(), await waitingExecution()];
+      gateway.workflowStates.set(executionId, 'not_found');
+      for (const o of others) gateway.workflowStates.set(o.executionId, 'running');
+      const source = { source: 'operator' as const };
+      expect((await reconciliation.reconcileExecution(executionId, source, { notFoundConfirmMs: 60_000 })).deferReason).toBe('NOT_FOUND_UNCONFIRMED');
+      expect(await reconciliation.reconcileExecution(executionId, source, { notFoundConfirmMs: 0 })).toMatchObject({ outcome: 'reconciled_failed', executionStatus: 'FAILED' });
+      for (const o of others) expect((await executionRow(ctx.pool, o.executionId)).status).toBe('WAITING_FOR_APPROVAL');
+    });
+
+    it('an operator request whose breaker probe cannot reach Temporal changes nothing', async () => {
+      await waitingExecution();
+      gateway.workflowStates.set(executionId, 'not_found');
+      const describe = gateway.describeWorkflow.bind(gateway);
+      let calls = 0;
+      gateway.describeWorkflow = async (id: string) => {
+        calls++;
+        if (calls > 1) throw temporalDown();
+        return describe(id);
+      };
+      try {
+        expect(await reconciliation.reconcileExecution(executionId, { source: 'operator' }, { notFoundConfirmMs: 0 })).toMatchObject({
+          outcome: 'deferred',
+          deferReason: 'TEMPORAL_UNAVAILABLE',
+        });
+      } finally {
+        gateway.describeWorkflow = describe;
+      }
+      expect((await executionRow(ctx.pool, executionId)).status).toBe('WAITING_FOR_APPROVAL');
+    });
+
     it('repeated reconciliation applies the transition once', async () => {
       gateway.workflowStates.set(executionId, 'terminated');
       expect((await reconcile(executionId)).outcome).toBe('reconciled_failed');

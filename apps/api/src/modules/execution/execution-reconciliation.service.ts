@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { and, asc, inArray, isNotNull, lte } from 'drizzle-orm';
+import { and, asc, inArray, isNotNull, lte, ne } from 'drizzle-orm';
 import {
   ACTIVE_EXECUTION_STATUSES,
   isTerminalExecutionStatus,
@@ -47,6 +47,15 @@ interface RequestSource {
   source: 'scan' | 'operator';
   actor?: ActorRef | null;
   requestId?: string | null;
+}
+
+/**
+ * Namespace-wide breaker (ADR-023): when at least 3 inspected workflows, and at least half of those
+ * inspected, are `not_found`, the pattern points to a wrong Temporal namespace or address, so none is failed.
+ * The scan and the operator endpoint apply the same rule.
+ */
+export function isSuspectedMisconfiguration(notFound: number, inspected: number): boolean {
+  return notFound >= 3 && notFound * 2 >= inspected;
 }
 
 /** Deferrals that retrying will not resolve: an operator has to look. */
@@ -98,7 +107,11 @@ export class ExecutionReconciliationService {
     private readonly audit: AuditService,
   ) {}
 
-  /** One execution, on request (operator endpoint). Same rules as the scan. */
+  /**
+   * One execution, on request (operator endpoint). Same rules as the scan, including the two-stage
+   * `not_found` confirmation and the namespace-wide breaker (a `not_found` answer triggers a read-only probe
+   * of other active workflows). There is no override that bypasses either rule.
+   */
   async reconcileExecution(executionId: string, source: RequestSource, options: ReconciliationOptions = {}): Promise<ExecutionReconciliationDto> {
     const row = await this.store.find(executionId);
     if (!row) throw executionNotFound();
@@ -122,7 +135,46 @@ export class ExecutionReconciliationService {
       return this.result(row.id, 'deferred', null, 'TEMPORAL_UNAVAILABLE', row.status);
     }
     this.lastChecked.set(row.id, Date.now());
-    return this.apply(row, state, source, { ...RECONCILIATION_DEFAULTS, ...options }, false);
+    const opts = { ...RECONCILIATION_DEFAULTS, ...options };
+    let misconfigured = false;
+    if (state === 'not_found') {
+      // The operator path applies the same namespace-wide breaker as the scan: one manual request must not
+      // fail an execution while many other workflows are also reported missing (wrong namespace/address).
+      const probe = await this.probeNamespace(row.id, opts.batchSize - 1);
+      if (probe === 'unavailable') return this.result(row.id, 'deferred', state, 'TEMPORAL_UNAVAILABLE', row.status);
+      misconfigured = isSuspectedMisconfiguration(probe.notFound + 1, probe.inspected + 1);
+      if (misconfigured) {
+        this.logger.error(
+          { event: 'execution_reconciliation.suspected_misconfiguration', notFound: probe.notFound + 1, inspected: probe.inspected + 1, source: source.source },
+          'Many orchestration workflows reported missing at once; no execution was failed (check TEMPORAL_NAMESPACE / TEMPORAL_ADDRESS)',
+        );
+      }
+    }
+    return this.apply(row, state, source, opts, misconfigured);
+  }
+
+  /**
+   * Describes up to `limit` other active executions' workflows (read-only) so a single-execution request can
+   * apply the namespace-wide breaker. Any Temporal error makes the answer uncertain.
+   */
+  private async probeNamespace(excludeId: string, limit: number): Promise<{ notFound: number; inspected: number } | 'unavailable'> {
+    if (limit <= 0) return { notFound: 0, inspected: 0 };
+    const others = await this.store.db
+      .select({ id: executions.id })
+      .from(executions)
+      .where(and(inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES]), isNotNull(executions.temporalWorkflowId), ne(executions.id, excludeId)))
+      .orderBy(asc(executions.updatedAt), asc(executions.id))
+      .limit(limit);
+    let notFound = 0;
+    for (const other of others) {
+      try {
+        if ((await this.gateway.describeWorkflow(other.id)) === 'not_found') notFound++;
+      } catch (err) {
+        this.logUnavailable(err, others.length);
+        return 'unavailable';
+      }
+    }
+    return { notFound, inspected: others.length };
   }
 
   /** Periodic scan (Control Plane Worker). Inspects at most `batchSize` idle active executions per run. */
@@ -167,7 +219,7 @@ export class ExecutionReconciliationService {
       }
     }
     const missing = described.filter((d) => d.state === 'not_found').length;
-    const misconfigured = missing >= 3 && missing * 2 >= described.length;
+    const misconfigured = isSuspectedMisconfiguration(missing, described.length);
     if (misconfigured) {
       result.suspectedMisconfiguration = true;
       this.logger.error(

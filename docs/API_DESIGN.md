@@ -116,11 +116,16 @@ Discard — `DELETE /workflows/:id/draft?draftId=<id>&expectedRevision=3`:
 - POST /api/v1/executions/:id/cancel
 - POST /api/v1/executions/:id/reconcile
 
-### Reconciling an execution (ADR-023, proposed)
+### Reconciling an execution (ADR-023)
 
 `POST /api/v1/executions/:id/reconcile` inspects the execution's
 orchestration workflow now and applies the same rules as the Control Plane
-Worker's automatic scan.
+Worker's automatic scan, including the two-stage `not_found` confirmation and
+the namespace-wide breaker. There is no manual override: when the workflow is
+`not_found`, the endpoint also describes (read-only) up to 19 other active
+executions' workflows, and returns `SUSPECTED_MISCONFIGURATION` without
+changing anything if at least 3, and at least half, of all inspected
+workflows are missing.
 
 - **Access:** Owners only, through the dedicated permission
   `execution:reconcile` (L4.5). `execution:cancel` alone does not grant it.
