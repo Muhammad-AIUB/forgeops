@@ -1,9 +1,13 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CSRF_HEADER } from '@forgeops/contracts';
 import { ExecutionControlService } from '../../src/modules/execution/execution-control.service';
 import { LOG_LIMIT_WARNING, LOG_LIMITS } from '../../src/modules/execution/execution.util';
 import { TemporalGateway } from '../../src/modules/execution/temporal/temporal-gateway';
 import { ApprovalsService } from '../../src/modules/approvals/approvals.service';
+import { sql } from 'drizzle-orm';
+import { CONTROL_PLANE_WRITE_BOUNDS } from '../../src/common/database/bounded-transaction';
+import type { Tx } from '../../src/common/database/database.module';
+import { AuditService, type AuditRecordInput } from '../../src/modules/audit/audit.service';
 import { createUser, login, resetDatabase, startTestApp, type Session, type TestContext } from '../support/test-app';
 import { auditActions, createPublishedWorkflow, executionRow, FakeTemporalGateway, startExecution, stepStatuses, type WorkflowFixture } from './fixtures';
 
@@ -195,6 +199,105 @@ describe('ExecutionControlService (Control Plane Worker interface)', () => {
     // Even after the execution is terminal, a duplicate delivery is still classified, not rejected.
     await control.completeExecution(id);
     expect(await control.recordStepResult(result)).toEqual({ applied: false, duplicate: 'identical' });
+  });
+
+  describe('recordStepResult is one transaction (Medium-1: a failed recording leaves nothing behind)', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    async function storedResults(): Promise<number> {
+      const { rows } = await ctx.pool.query(`select count(*)::int as n from execution_step_results where execution_id = $1`, [id]);
+      return rows[0].n as number;
+    }
+
+    it('a first result whose transaction fails part-way stores nothing; the retry records it once', async () => {
+      await control.markRunning(id);
+      await control.markStepRunning(id, 'log', 1);
+      const result = { executionId: id, stepId: 'log', attempt: 1, outcome: 'succeeded' as const, output: { logged: true, length: 5 } };
+      // The result row and the step update are written before the log insert fails: all must roll back.
+      await expect(
+        control.recordStepResult({ ...result, logs: [{ level: 'loud' as never, message: 'x' }] }),
+      ).rejects.toMatchObject({ code: 'INVALID_LOG_LEVEL' });
+      expect(await storedResults()).toBe(0);
+      expect((await stepStatuses(ctx.pool, id)).log).toBe('RUNNING');
+
+      expect(await control.recordStepResult(result)).toEqual({ applied: true, duplicate: null });
+      expect(await control.recordStepResult(result)).toEqual({ applied: false, duplicate: 'identical' });
+      expect(await storedResults()).toBe(1);
+    });
+
+    it('a conflicting duplicate whose transaction fails AFTER its audit row was written is rolled back; the retry audits once', async () => {
+      await control.markRunning(id);
+      await control.markStepRunning(id, 'log', 1);
+      const result = { executionId: id, stepId: 'log', attempt: 1, outcome: 'succeeded' as const, output: { logged: true, length: 5 } };
+      await control.recordStepResult(result);
+      const audit = ctx.app.get(AuditService);
+      const original = audit.record.bind(audit);
+      let visibleInsideTransaction = -1;
+      vi.spyOn(audit, 'record').mockImplementationOnce(async (input: AuditRecordInput, tx?: unknown) => {
+        await original(input, tx as Tx); // the audit row IS written, inside the recording transaction...
+        const r = await (tx as Tx).execute(
+          sql`select count(*)::int as n from audit_events where action = 'execution.step_result_conflict' and target_id = ${id}`,
+        );
+        visibleInsideTransaction = Number(r.rows[0]!.n);
+        throw new Error('failure after the audit write'); // ...then the transaction fails
+      });
+
+      const conflicting = { ...result, output: { logged: true, length: 999 } };
+      await expect(control.recordStepResult(conflicting)).rejects.toThrow('failure after the audit write');
+      expect(visibleInsideTransaction).toBe(1);
+      const conflicts = async () => (await auditActions(ctx.pool, id)).filter((a) => a.action === 'execution.step_result_conflict');
+      expect(await conflicts()).toHaveLength(0); // rolled back with the transaction
+      expect(await storedResults()).toBe(1);
+
+      expect(await control.recordStepResult(conflicting)).toEqual({ applied: false, duplicate: 'conflicting' });
+      expect(await conflicts()).toHaveLength(1);
+      const { rows } = await ctx.pool.query(`select output from execution_steps where execution_id = $1 and step_id = 'log'`, [id]);
+      expect(rows[0].output).toEqual({ logged: true, length: 5 }); // first result wins
+    });
+
+    it('a recording blocked on the execution row lock ends with lock_timeout (bounded), stores nothing, and the retry records once', async () => {
+      await control.markRunning(id);
+      await control.markStepRunning(id, 'log', 1);
+      const result = { executionId: id, stepId: 'log', attempt: 1, outcome: 'succeeded' as const, output: { logged: true, length: 5 } };
+      const holder = await ctx.pool.connect();
+      try {
+        await holder.query('begin');
+        await holder.query('select id from executions where id = $1 for update', [id]);
+        const started = Date.now();
+        const error = await control.recordStepResult(result).then(
+          () => null,
+          (e: unknown) => e,
+        );
+        const elapsed = Date.now() - started;
+        expect(error).toMatchObject({ cause: { code: '55P03' } }); // lock_not_available
+        expect(elapsed).toBeGreaterThanOrEqual(CONTROL_PLANE_WRITE_BOUNDS.lockTimeoutMs - 100);
+        expect(elapsed).toBeLessThan(CONTROL_PLANE_WRITE_BOUNDS.deadlineMs);
+        await holder.query('commit');
+      } finally {
+        await holder.query('rollback').catch(() => undefined); // never return a client with an open transaction
+        holder.release();
+      }
+      expect(await storedResults()).toBe(0);
+      expect(await control.recordStepResult(result)).toEqual({ applied: true, duplicate: null });
+      expect(await storedResults()).toBe(1);
+    });
+
+    it('appendLog is bounded the same way (lock on the execution row → lock_timeout, nothing written)', async () => {
+      const holder = await ctx.pool.connect();
+      try {
+        await holder.query('begin');
+        await holder.query('select id from executions where id = $1 for update', [id]);
+        await expect(control.appendLog(id, 'log', 'warn', 'retrying')).rejects.toMatchObject({ cause: { code: '55P03' } });
+        await holder.query('commit');
+      } finally {
+        await holder.query('rollback').catch(() => undefined); // never return a client with an open transaction
+        holder.release();
+      }
+      const { rows } = await ctx.pool.query(`select count(*)::int as n from execution_logs where execution_id = $1 and message = 'retrying'`, [id]);
+      expect(rows[0].n).toBe(0);
+    });
   });
 
   it('handles concurrent deliveries of the same result exactly once', async () => {
