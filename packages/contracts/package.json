@@ -2,6 +2,9 @@
   "name": "@forgeops/contracts",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "description": "Shared, versioned ForgeOps contracts: workflow definitions, Activity Registry, dispatch envelopes, permissions and API types",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

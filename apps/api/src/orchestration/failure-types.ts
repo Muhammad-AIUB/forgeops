@@ -4,7 +4,10 @@
  * `failExecution` unchanged. This file has NO imports: the interpreter workflow bundle imports it.
  */
 export const DISPATCH_FAILURE = {
-  /** Retryable: Worker Runtime unreachable, timed out, 5xx (ADR-021 §4.8). */
+  /**
+   * Worker Runtime not ready, unreachable, timed out, 5xx (ADR-021 §4.8). Retryable while tries remain; thrown
+   * as non-retryable once the dispatch's limit for that kind of failure is reached (C-1).
+   */
   INFRASTRUCTURE: 'INFRASTRUCTURE',
   /** Retryable: the activity reported a retryable failure and Temporal attempts remain. */
   TRANSIENT: 'TRANSIENT',

@@ -3,10 +3,11 @@ import { NestFactory } from '@nestjs/core';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Logger as PinoLogger } from 'nestjs-pino';
 import { CONTROL_PLANE_TASK_QUEUE } from '@forgeops/contracts';
-import type { AppConfig } from '../../common/config/config';
+import { temporalConnectionOptions, type AppConfig } from '../../common/config/config';
 import { ApprovalsService } from '../../modules/approvals/approvals.service';
 import { ExecutionReconciliationService } from '../../modules/execution/execution-reconciliation.service';
 import { ControlPlaneActivities, createActivityHandlers } from '../activities/control-plane.activities';
+import { DispatchKeyStore } from '../dispatch/dispatch-keys';
 import { startApprovalSignalRedelivery } from './approval-signal-redelivery';
 import { ControlPlaneWorkerModule } from './control-plane-worker.module';
 
@@ -34,9 +35,19 @@ export async function runControlPlaneWorker(config: AppConfig): Promise<void> {
   app.enableShutdownHooks();
   const logger = new Logger('ControlPlaneWorker');
 
+  // Fail closed before polling Temporal: a worker without valid dispatch keys would accept workflow tasks
+  // and then fail every step (ADR-021 security assessment F-03). Errors name settings, never key material.
+  try {
+    const { keyIds } = app.get(DispatchKeyStore).get();
+    logger.log(`Dispatch keys loaded (control plane ${keyIds.controlPlane}, worker runtime ${keyIds.workerRuntime.join(',')})`);
+  } catch (err) {
+    await app.close();
+    throw err;
+  }
+
   let connection: NativeConnection | undefined;
   try {
-    connection = await NativeConnection.connect({ address: config.TEMPORAL_ADDRESS });
+    connection = await NativeConnection.connect(temporalConnectionOptions(config));
     const worker = await Worker.create({
       connection,
       namespace: config.TEMPORAL_NAMESPACE,

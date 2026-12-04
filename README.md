@@ -203,7 +203,7 @@ The rows for frontend hosting, database placement, the reverse proxy and contain
   - **no VPS**;
   - an **absolute budget of $0**;
   - Temporal remains the preferred orchestration engine for now.
-- **Production deployment feasibility is unresolved.** No hosting path has been verified for Temporal and the two worker processes under these constraints. The full architecture cannot be deployed to production for free.
+- **Production deployment feasibility is unresolved.** No hosting path has been verified for Temporal and the two worker processes under these constraints. The full architecture cannot be deployed to production for free. The 2026-12-04 feasibility check, with provider evidence and the minimum decision needed, is in [docs/DEPLOYMENT_ARCHITECTURE.md](docs/DEPLOYMENT_ARCHITECTURE.md); deployment steps and variables in [docs/PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md); operations in [docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md).
 - **Positioning:** ForgeOps does **not** claim to be self-hosted under the proposed managed-service architecture.
 - **Temporal UI:** it remains local or private and is never publicly exposed (ADR-017).
 - **Background material:**

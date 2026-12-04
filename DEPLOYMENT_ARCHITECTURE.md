@@ -1,5 +1,7 @@
 # ForgeOps - Deployment Architecture
 
+> **Note (2026-12-04):** this is the original single-server draft behind ADR-013/015/016. It is kept because those ADRs are still recorded, but the owner's current direction (Vercel-first, no VPS, $0) is evaluated in [docs/DEPLOYMENT_ARCHITECTURE.md](docs/DEPLOYMENT_ARCHITECTURE.md). Neither is an accepted production design yet.
+
 ## 1. Deployment Strategy
 - Deployment Model: Self-hosted
 - Infrastructure: Single VPS / Server
@@ -39,6 +41,9 @@ Kubernetes is intentionally excluded from the MVP to avoid unnecessary operation
 ## 8. Backup & Recovery
 
 ## 9. Security Considerations
+
+> Note (2026-12-04): Worker Runtime isolation requirements from the ADR-021 security assessment (dedicated OS user or container, egress filtering, TLS on a private network, one instance) are listed in `docs/security/ADR-021-SECURITY-ASSESSMENT.md` §6–§9. This file's single-server design remains under review.
+
 
 
 ## 10. MVP Deployment Strategy

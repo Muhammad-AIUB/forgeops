@@ -6,6 +6,10 @@ Resume from this file in later sessions. Plan: [`IMPLEMENTATION_PLAN.md`](IMPLEM
 
 Phases 0–6 done for the **local development** scope (2026-11-30). Production delivery is blocked by unresolved hosting under the $0 / no-VPS constraints, not by code.
 
+**2026-12-04 production-readiness pass:** PR #2 (L4.3–L4.5) CI green on all four jobs. ADR-023 operator path now applies the namespace-wide breaker (implemented and tested); ADR-023 itself remains **Proposed** pending explicit owner approval. Temporal TLS / API key and API bind address made configurable. `apps/web/vercel.json`, [`DEPLOYMENT_ARCHITECTURE.md`](DEPLOYMENT_ARCHITECTURE.md), [`PRODUCTION_DEPLOYMENT.md`](PRODUCTION_DEPLOYMENT.md) and [`PRODUCTION_RUNBOOK.md`](PRODUCTION_RUNBOOK.md) added. Nothing is hosted: Temporal, the Control Plane Worker and the Worker Runtime have no $0 card-free host, and Vercel no longer builds the repository's Node.js 20 baseline (owner decision).
+
+**2026-12-04 Node.js 24 migration + readiness probe:** runtime moved from Node.js 20.20 (end of life 2026-04-30; not built by Vercel) to Node.js 24.23.0 (`.nvmrc`, `engines.node` `24.x` in root and every workspace, `@types/node` ^24.19). Rationale and compatibility review in [ADR-024](adr/024-nodejs-24-runtime.md) (**Accepted** by the owner on 2026-12-04). Verified locally on Node 24.23.0: ESLint clean, typecheck (incl. E2E suite), unit tests (contracts 21, worker-runtime 25, web 60, API 110), production build, API integration suite (279/279 pre-existing tests pass with Testcontainers PostgreSQL + Temporal dev server). Added public `GET /api/v1/ready` (200 only when PostgreSQL and Temporal are reachable, 503 otherwise, no details; concurrent probes coalesced) with an integration test (system suite 9/9). Hosting is still blocked (no Vercel login, no card-free always-on host for Temporal and both workers); see [`DEPLOYMENT_ARCHITECTURE.md`](DEPLOYMENT_ARCHITECTURE.md). Browser E2E was not run locally. CI run 47341184406 on commit e0bae24 (Node 24.23.0 confirmed in the setup-node log) passed all four jobs: lint, typecheck + unit tests, API integration, full-stack smoke + browser E2E.
+
 ## Feature matrix
 
 Legend: ✅ implemented, tested and integrated in the local stack · 🟡 partial (see notes)
@@ -221,6 +225,32 @@ Files: `execution-reconciliation.service.ts` (new), `execution-control.service.t
 - A new test covers the terminal case: the request becomes CANCELLED, and a decision gets 409 `APPROVAL_ALREADY_DECIDED`.
 - The L4.4 assertion "PENDING stays PENDING" now expects CANCELLED.
 
+## ADR-021 security audit and dispatch hardening (2026-12-04; ADR-025 Proposed)
+
+Assessment: `docs/security/ADR-021-SECURITY-ASSESSMENT.md` (threat model, findings F-01…F-09, remaining risks R-01…R-08, production checklist).
+
+- F-01 canonical JSON now covers `__proto__` keys (signature coverage).
+- F-02 restart fence: jobs issued before the Worker Runtime started are refused (`503 JOB_PREDATES_RUNTIME`, transient); the runtime listens ~10 s after start.
+- F-03 production never uses `.secrets/` default key paths; the Control Plane Worker validates keys before polling Temporal.
+- F-04/F-05 Worker Runtime started with a minimal environment under the Node.js permission model; refuses control-plane credentials; production refuses to start unrestricted.
+- F-06 key rotation with one previous public key per direction; F-07 one key pair for both directions refused.
+- F-08 10 s request-body deadline and 64-connection cap on the Worker Runtime; F-09 production requires https for a non-loopback Worker Runtime URL.
+- Not solved (infrastructure): OS/container isolation, egress filtering, TLS front end, key-management service.
+
+Independent re-review (2026-12-05, assessment §11–§12): fixed a High link escape in the restricted launch (workspace links in the repository `node_modules` let the runtime read `apps/api/.env`); the restriction check now requires `fs.read` and `inspector` to be denied; a host-local single-instance lock (loopback port 4101); `canonicalJson` refuses non-JSON objects; `WORKER_RUNTIME_URL` without credentials and no disabled TLS verification in production. Added real-PostgreSQL tests for conflicting concurrent results, late and cross-execution results and the unique index.
+
+Committed locally as `86b93d3` (code) and `446686f` (documentation); not pushed, CI not run on them.
+
+Post-commit review (2026-12-05, assessment §13; committed locally after `446686f`, not pushed):
+- C-1 restart retries: dispatch failures are classified as "not ready" (job not run: no connection, `JOB_PREDATES_RUNTIME`, `BUSY`), "may have run" or "permanent". The step plan gives Temporal 6 tries (backoff covers 60 s, at most 10); only "not ready" tries go beyond the Registry's `maximumAttempts`. Each retried try logs Temporal's real try number to the step log. A Worker Runtime restart no longer fails steps (previously possible in ~6 s). Tested against real Temporal (`dispatch-restart.int.test.ts`).
+- C-2 a malformed `WORKER_RUNTIME_URL` is a named configuration error instead of a raw TypeError that could print the value; query and fragment are refused; the Control Plane Worker loads configuration inside its error handler.
+- C-3 documentation of the instance-lock order corrected.
+
+Independent review of those commits (2026-12-05, assessment §14; follow-up committed locally as `ccad011`, documentation in the commit that follows it, **not pushed**):
+- Medium-1 fixed: after the Worker Runtime answered, a failure to record the verified result, to write the invalid-result audit event, or to check the result is retried only below the Registry's `maximumAttempts` (it had used the raised 6-try limit). Tested on real Temporal (`dispatch-restart.int.test.ts`) and real PostgreSQL (`execution-control.int.test.ts`, transaction rollback).
+- Medium-1 hang gap fixed (final review): heartbeats run until the dispatch try ends, and its database writes are bounded (`boundedTransaction`: SET LOCAL statement/lock/idle-in-transaction timeouts, pool connect timeout, 8 s deadline that destroys the connection; 9 s activity deadline), so a hung database cannot end the try through Temporal's heartbeat timeout. Tested on real PostgreSQL (`bounded-transaction.int.test.ts`, lock waits in `execution-control.int.test.ts`) and real Temporal (hung recording → 3 and 2 runs).
+- Open: Medium-2 ("not ready" tries use up Temporal try numbers), Low-1 (`EHOSTUNREACH`/`ENETUNREACH` after delivery), Low-2 (unsigned 503 on plain http), part of Low-3 (one weak C-1 unit test, test port race).
+
 ## Known issues and technical debt
 
 - The builder seeds its state once from the cached workflow; if the cache is stale when it opens, the first save is a (safe) 409 instead of showing the newer draft up front. Edits typed while "Load latest draft" is in flight are replaced by the loaded draft.
@@ -228,7 +258,7 @@ Files: `execution-reconciliation.service.ts` (new), `execution-control.service.t
 - Web bundle is a single 640 kB chunk (no route-level code splitting yet).
 - E2E runs leave their `e2e-` / `e2e-ui-` data in the local database (nothing is deleted). The per-account login limit (10 per 15 min) can trip if the smoke script and the browser suite run back to back as the same Owner.
 - One logical attempt per step; operator-started new attempts after a failure are not implemented (ADR-021 open point 8).
-- Worker Runtime replay cache is in memory; dispatch keys are local-development keys (ADR-021 open points 1–2).
+- Worker Runtime replay cache is in memory and per process; a restart fence keeps it complete across restarts (ADR-025 Proposed), but only one runtime instance is supported. Dispatch keys are files; no key-management service (ADR-021 open point 1).
 - PENDING approvals past `expiresAt` show as EXPIRED in reads before the interpreter expires them.
 - Audit `action` filter is exact match only.
 - Lint is syntax-level only (not type-aware): rules such as `no-floating-promises` are not enforced. `eslint-plugin-react-hooks` 7 brings Babel into the dev dependencies (React Compiler analysis); only its two classic hook rules are enabled.
@@ -247,8 +277,8 @@ Files: `execution-reconciliation.service.ts` (new), `execution-control.service.t
 ## Unresolved architecture decisions (owner)
 
 1. Production hosting of the API, Control Plane Worker, Worker Runtime and Temporal under $0 / no VPS (spike plan Q2).
-2. Worker Runtime isolation mechanism (security review M4; ADR-021 open points 5–7).
-3. Final dispatch authentication, key management, job TTL, replay persistence and payload limits (ADR-021 §7).
+2. Worker Runtime isolation mechanism beyond the Node.js permission model (security review M4; ADR-021 open points 5–7; assessment R-01, R-02).
+3. Final dispatch authentication, key management, job TTL and payload limits (ADR-021 §7); approval of ADR-025 (restart fence, key rotation, restricted launch).
 4. Production approval timeout (ADR-007).
 
 ## Next exact tasks
