@@ -83,7 +83,19 @@ export const signedResultSchema = z
   .strict();
 export type SignedResult = z.infer<typeof signedResultSchema>;
 
-/** Deterministic JSON (sorted object keys) so both sides sign and hash identical bytes. */
+/**
+ * Deterministic JSON (sorted object keys) so both sides sign and hash identical bytes.
+ *
+ * Every own enumerable key is kept, including `__proto__`: `JSON.parse` creates `__proto__` as an ordinary
+ * own property, and a plain assignment (`out[key] = v`) would instead set the prototype and silently drop
+ * the key from the canonical form. The signature would then not cover that key, so a tampered envelope
+ * could carry unsigned content (ADR-021 security assessment F-01). `Object.fromEntries` defines own data
+ * properties, so the canonical form covers every key that `JSON.stringify` of the received value would.
+ *
+ * Only JSON data is accepted: plain objects, arrays, strings, numbers, booleans and null. A class instance
+ * (Date, Map, Buffer, ...) throws, because its canonical form (`{}` for a Map) would differ from what
+ * `JSON.stringify` sends, so a signer could sign something other than what it transmits (security re-review).
+ */
 export function canonicalJson(value: unknown): string {
   return JSON.stringify(sortKeys(value));
 }
@@ -91,12 +103,15 @@ export function canonicalJson(value: unknown): string {
 function sortKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeys);
   if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const v = (value as Record<string, unknown>)[key];
-      if (v !== undefined) out[key] = sortKeys(v);
+    const proto = Object.getPrototypeOf(value) as unknown;
+    if (proto !== Object.prototype && proto !== null) throw new TypeError('canonicalJson accepts JSON data only (plain objects and arrays)');
+    const record = value as Record<string, unknown>;
+    const entries: [string, unknown][] = [];
+    for (const key of Object.keys(record).sort()) {
+      const v = record[key];
+      if (v !== undefined) entries.push([key, sortKeys(v)]);
     }
-    return out;
+    return Object.fromEntries(entries);
   }
   return value;
 }

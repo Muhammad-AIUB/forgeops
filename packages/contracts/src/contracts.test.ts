@@ -145,6 +145,42 @@ describe('canonicalJson', () => {
       '{"a":{"c":[3,{"e":2,"f":1}],"d":2},"b":1}',
     );
   });
+
+  it('covers a parsed __proto__ key, so a signature over the canonical form also covers it (F-01)', () => {
+    const tampered = JSON.parse('{"input":{"text":"x","__proto__":{"evil":1}}}') as unknown;
+    const original = JSON.parse('{"input":{"text":"x"}}') as unknown;
+    expect(canonicalJson(tampered)).not.toBe(canonicalJson(original));
+    expect(canonicalJson(tampered)).toBe('{"input":{"__proto__":{"evil":1},"text":"x"}}');
+    // The canonical form never changes the prototype of the rebuilt object.
+    expect(canonicalJson(JSON.parse('{"__proto__":{"polluted":true}}'))).toBe('{"__proto__":{"polluted":true}}');
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  // Security re-review: every key that can arrive in a parsed envelope is covered, in one canonical form.
+  it('covers constructor and prototype keys at any depth, in objects and arrays', () => {
+    const parsed = JSON.parse('{"a":[{"constructor":{"prototype":{"x":1}}},null],"prototype":2}') as unknown;
+    expect(canonicalJson(parsed)).toBe('{"a":[{"constructor":{"prototype":{"x":1}}},null],"prototype":2}');
+    expect(canonicalJson(parsed)).not.toBe(canonicalJson(JSON.parse('{"a":[{},null],"prototype":2}')));
+  });
+
+  it('is deterministic for unicode keys and values, numbers and nulls (signer and verifier agree after JSON transport)', () => {
+    const value = { é: 'ü', e: '\u{1F600}', z: [1e21, -0, 0.1, 5e-324, null], lone: '\ud800', 'a\u0000b': true };
+    const once = canonicalJson(value);
+    expect(canonicalJson(JSON.parse(JSON.stringify(value)))).toBe(once);
+    expect(canonicalJson(JSON.parse(once))).toBe(once);
+    // Lone surrogates are escaped, so the UTF-8 bytes that are signed are well defined.
+    expect(once).toContain('\\ud800');
+  });
+
+  it('keeps the last of duplicate keys exactly as JSON.parse does (one parsed value, one canonical form)', () => {
+    expect(canonicalJson(JSON.parse('{"a":1,"a":2}'))).toBe('{"a":2}');
+  });
+
+  it('refuses non-JSON objects instead of signing a form that differs from what is sent', () => {
+    expect(() => canonicalJson({ when: new Date(0) })).toThrow(TypeError);
+    expect(() => canonicalJson([new Map([['a', 1]])])).toThrow(TypeError);
+    expect(canonicalJson(Object.assign(Object.create(null) as object, { b: 1, a: 2 }))).toBe('{"a":2,"b":1}');
+  });
 });
 
 describe('draft revision contracts', () => {

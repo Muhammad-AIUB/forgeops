@@ -216,7 +216,7 @@ export class ControlPlaneActivities {
 
     let result;
     try {
-      result = verifyResult(response.body, job, activity, keys.workerRuntimePublicKey);
+      result = verifyResult(response.body, job, activity, keys.workerRuntimePublicKeys);
     } catch (err) {
       if (err instanceof InvalidResultError) return this.rejectResult(input, job, activity, err);
       throw err;

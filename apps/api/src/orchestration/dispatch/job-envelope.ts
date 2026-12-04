@@ -95,7 +95,8 @@ export function verifyResult(
   body: unknown,
   job: JobPayload,
   activity: Pick<ActivityDefinition, 'resultSchema'>,
-  workerRuntimePublicKey: KeyObject,
+  /** The active Worker Runtime public key, or [active, previous] during a key rotation (F-06). */
+  workerRuntimePublicKey: KeyObject | readonly KeyObject[],
 ): ResultPayload {
   if (!isRecord(body) || !isRecord(body.payload) || typeof body.signature !== 'string' || Object.keys(body).length !== 2) {
     throw new InvalidResultError('envelope');
@@ -103,7 +104,10 @@ export function verifyResult(
   const raw = body.payload;
 
   // 1. Authenticity.
-  if (!verifySignature(canonicalJson(raw), body.signature, workerRuntimePublicKey)) {
+  const keys: readonly KeyObject[] = Array.isArray(workerRuntimePublicKey) ? workerRuntimePublicKey : [workerRuntimePublicKey as KeyObject];
+  const signed = canonicalJson(raw);
+  const signature = body.signature;
+  if (keys.length === 0 || !keys.some((key) => verifySignature(signed, signature, key))) {
     throw new InvalidResultError('signature');
   }
 

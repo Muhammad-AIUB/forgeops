@@ -33,6 +33,7 @@ export type RejectionCode =
   | 'ACTIVITY_NOT_ALLOWED'
   | 'ACTIVITY_UNAVAILABLE'
   | 'INVALID_INPUT'
+  | 'JOB_PREDATES_RUNTIME'
   | 'BUSY';
 
 export class JobRejection extends Error {
@@ -46,9 +47,15 @@ export class JobRejection extends Error {
 }
 
 export interface JobProcessorOptions {
-  controlPlanePublicKey: KeyObject;
+  /** Active Control Plane public key, or [active, previous] during a key rotation (F-06). */
+  controlPlanePublicKey: KeyObject | readonly KeyObject[];
   workerRuntimePrivateKey: KeyObject;
   now?: () => number;
+  /**
+   * Start time of this process (epoch ms, this process's clock). Jobs issued at or before
+   * `startedAt + CLOCK_SKEW_MS` are refused (restart fence, F-02). Defaults to `now()` at construction.
+   */
+  startedAt?: number;
   registry?: readonly ActivityDefinition[];
   registryVersion?: string;
   implementations?: ReadonlyMap<string, ActivityImplementation>;
@@ -67,11 +74,25 @@ export class JobProcessor {
   private readonly registry: readonly ActivityDefinition[];
   private readonly registryVersion: string;
   private readonly implementations: ReadonlyMap<string, ActivityImplementation>;
-  /** jobId → expiresAt. In memory (provisional, IMPLEMENTATION_PLAN §9): after a restart only expiry bounds replay. */
+  private readonly controlPlanePublicKeys: readonly KeyObject[];
+  /**
+   * jobId → expiresAt. In memory. It is complete for this process because of the restart fence: a job
+   * issued before this process started can never be accepted, so the jobs that could be replayed into
+   * this process are exactly the ones this map has seen (F-02). It is not shared between instances:
+   * running more than one Worker Runtime instance for the same audience is not supported (R-03).
+   */
   private readonly seenJobs = new Map<string, number>();
+  /** Jobs issued at or before this instant (Control Plane clock, within CLOCK_SKEW_MS) are refused. */
+  readonly notIssuedBefore: number;
 
   constructor(private readonly options: JobProcessorOptions) {
     this.now = options.now ?? Date.now;
+    const keys = options.controlPlanePublicKey;
+    this.controlPlanePublicKeys = isKeyList(keys) ? [...keys] : [keys];
+    if (this.controlPlanePublicKeys.length < 1 || this.controlPlanePublicKeys.length > 2) {
+      throw new Error('JobProcessor needs one active and at most one previous Control Plane public key');
+    }
+    this.notIssuedBefore = (options.startedAt ?? this.now()) + CLOCK_SKEW_MS;
     this.registry = options.registry ?? ACTIVITY_REGISTRY;
     this.registryVersion = options.registryVersion ?? REGISTRY_VERSION;
     this.implementations = options.implementations ?? ACTIVITY_IMPLEMENTATIONS;
@@ -86,8 +107,10 @@ export class JobProcessor {
     const extraKeys = Object.keys(body).filter((k) => k !== 'payload' && k !== 'signature');
     if (extraKeys.length > 0) throw new JobRejection(400, 'INVALID_ENVELOPE');
 
-    // 2. Signature over the canonical payload bytes, verified with the Control Plane public key.
-    if (!verifySignature(canonicalJson(body.payload), body.signature, this.options.controlPlanePublicKey)) {
+    // 2. Signature over the canonical payload bytes, verified with the Control Plane public key(s).
+    const signed = canonicalJson(body.payload);
+    const signature = body.signature;
+    if (!this.controlPlanePublicKeys.some((key) => verifySignature(signed, signature, key))) {
       throw new JobRejection(401, 'INVALID_SIGNATURE');
     }
 
@@ -106,6 +129,10 @@ export class JobProcessor {
     }
     if (now > payload.expiresAt + CLOCK_SKEW_MS) throw new JobRejection(403, 'JOB_EXPIRED');
     if (payload.issuedAt > now + CLOCK_SKEW_MS) throw new JobRejection(403, 'JOB_NOT_YET_VALID');
+    // Restart fence (F-02): a job issued before this process started may already have run in a previous
+    // process whose replay cache is gone. Refusing it keeps a restart from re-opening the replay window.
+    // 503 is transient for the Control Plane Worker, which retries with a new jobId.
+    if (payload.issuedAt <= this.notIssuedBefore) throw new JobRejection(503, 'JOB_PREDATES_RUNTIME');
 
     // 5. Registry version and allowlist.
     if (payload.registryVersion !== this.registryVersion) throw new JobRejection(409, 'REGISTRY_VERSION_MISMATCH');
@@ -201,6 +228,10 @@ function verifySignature(data: string, signatureB64: string, key: KeyObject): bo
   } catch {
     return false;
   }
+}
+
+function isKeyList(value: KeyObject | readonly KeyObject[]): value is readonly KeyObject[] {
+  return Array.isArray(value);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
