@@ -226,18 +226,26 @@ ForgeOps then does the following:
      view.
    - If the namespace or address was wrong, fix the configuration and
      retry.
-   - If the workflow is really gone, the execution cannot resume. ForgeOps
-     does not end such an execution automatically; record the incident.
-   - The approval decision stays committed and unchanged.
-   - Do not cancel such an execution to "unstick" it: the cancel is
-     accepted, but the execution then stays in `CANCELLING` (observed in
-     the L4.3 live check).
+   - If the workflow is really gone, the execution cannot resume.
+     Orchestration reconciliation (ADR-023, see §9) ends it as FAILED with
+     `ORCHESTRATION_WORKFLOW_UNAVAILABLE`:
+     - **Automatically**, within about 5 minutes for a terminated workflow,
+       and about 10 minutes for a workflow that is not found.
+     - **At once**, with `POST /api/v1/executions/:id/reconcile` as an
+       Owner. A not-found workflow needs a second call at least 60 s later.
+   - The approval decision stays committed and unchanged. The next delivery
+     attempt then records the signal as `not_needed`, because the execution
+     has ended, and the item leaves the attention list.
+   - Do not cancel such an execution to "unstick" it. Before L4.4 that left
+     it in `CANCELLING` forever (observed in the L4.3 live check); now
+     reconciliation also ends that case as FAILED, but cancel adds nothing.
    - Do not edit `approval_requests` or `executions` by hand.
 
 ### Limitations
 
-- An execution whose workflow is gone is not ended automatically. It
-  stays active until an operator investigates.
+- Reconciliation of executions whose workflow is gone (§9, ADR-023) is
+  implemented, but ADR-023 is still **Proposed**. It needs the owner's
+  approval.
 - Nothing pushes an alert: visibility relies on the health component,
   structured logs and the API. No paid monitoring service is used.
 - Automatic redelivery runs only in the Control Plane Worker. While that
@@ -247,3 +255,123 @@ ForgeOps then does the following:
   as history. Only undelivered rows are reported.
 - Thresholds are per process (environment). The API and the Control Plane
   Worker should use the same values.
+
+## 9. Orchestration Reconciliation (L4.4, ADR-023, proposed)
+
+### Why an execution can become orphaned
+
+The interpreter workflow is the only thing that moves an execution to a
+terminal state. If the workflow goes away before it records the outcome,
+nothing else finishes the execution. Causes include:
+
+- `temporal workflow terminate`;
+- a restarted in-memory dev server;
+- retention;
+- an interpreter failure outside its own handling, for example a state
+  activity that exhausts its retries.
+
+Before L4.4 such an execution stayed RUNNING, WAITING_FOR_APPROVAL or
+CANCELLING forever.
+
+### How permanent loss is identified
+
+`TemporalGateway.describeWorkflow` asks Temporal for the workflow's status.
+Only Temporal's own answer counts; an RPC error is never treated as loss.
+
+| Temporal says | Execution |
+|---|---|
+| running / paused | unchanged |
+| terminated, failed, timed out | FAILED (`ORCHESTRATION_WORKFLOW_UNAVAILABLE`) |
+| cancelled, execution CANCELLING | CANCELLED (normal cancellation semantics) |
+| cancelled, no ForgeOps cancel | FAILED |
+| not found, confirmed by a second check ≥ 60 s later | FAILED |
+| not found for ≥ 3 executions and ≥ half of one scan | unchanged: suspected wrong namespace or address (error log) |
+| completed, but execution not terminal | unchanged: deferred, needs investigation |
+| continued-as-new / unknown | unchanged: deferred, needs investigation |
+| unreachable / deadline / any error | unchanged: deferred, retried next run |
+
+### Who changes what
+
+- `ExecutionReconciliationService`, in the Execution module, gathers the
+  evidence.
+- `ExecutionControlService.failOrphanedExecution` applies the transition in
+  one transaction under the execution row lock. In that transaction it:
+  - re-reads the status;
+  - transitions to FAILED;
+  - fails the current step;
+  - writes the audit events;
+  - sends the terminal notification.
+- Approvals, the Temporal gateway and the Worker Runtime never write
+  execution state.
+- No replacement workflow is ever started.
+
+### Approval decisions stay immutable
+
+- Reconciliation never touches approval rows. APPROVED stays APPROVED,
+  REJECTED stays REJECTED and EXPIRED stays EXPIRED.
+- Reconciliation does not mark the signal delivered.
+- The approval audit (`approval.*`) and the execution audit (`execution.*`)
+  stay separate records.
+
+### Duplicate and concurrent reconciliation
+
+- Every path takes the execution row lock and re-reads the status. A
+  second worker, an operator request, an interpreter timeout and an API
+  cancel therefore serialise.
+- Exactly one terminal transition wins. The others are skipped
+  (`already_terminal`) or refused by the state machine (409).
+
+### Trigger and cost
+
+- The Control Plane Worker's existing 15 s tick runs the scan after approval
+  redelivery.
+- It reads active executions with a workflow id that have not changed for
+  2 min. It inspects at most 20 per run, and each execution at most every
+  5 min, per process.
+- Confirmation, throttling and audit-once state lives in memory, so a
+  restart only delays work.
+
+### Visibility
+
+- **Execution detail.** It shows FAILED with `failureCategory`
+  `ORCHESTRATION_WORKFLOW_UNAVAILABLE` and a fixed reason, and the
+  requester is notified.
+- **Audit events:**
+  - `execution.orchestration_workflow_lost`
+  - `execution.failed`
+  - `execution.reconciled`
+  - `execution.reconciliation_skipped`
+  - `execution.reconciliation_deferred`
+- **Logs.** `execution_reconciliation.*` events, and the worker's
+  `execution_reconciliation.run` when a run changed or flagged something.
+- **Operator endpoint.** `POST /api/v1/executions/:id/reconcile` (permission
+  `execution:reconcile`, Owners only) answers
+  with the outcome, `workflowState`, `deferReason` and
+  `manualInterventionRequired`.
+
+### Operator procedure
+
+1. Look for executions that failed with category
+   `ORCHESTRATION_WORKFLOW_UNAVAILABLE`, and for
+   `execution.reconciliation_deferred` audit events.
+2. For `WORKFLOW_COMPLETED` or `UNKNOWN_STATUS`:
+   - Inspect the workflow `execution-<executionId>` in the private Temporal
+     UI (ADR-017).
+   - The execution stays unchanged on purpose; record the incident.
+3. For `SUSPECTED_MISCONFIGURATION`, check `TEMPORAL_NAMESPACE` and
+   `TEMPORAL_ADDRESS` of the API and the Control Plane Worker.
+4. Running the work again means starting a new execution. Terminal
+   executions never restart.
+
+### Limitations
+
+- ADR-023 is Proposed and awaits the owner's approval.
+- Detection needs a running Control Plane Worker, or an Owner request with
+  `execution:reconcile`.
+- Each active execution costs one extra `describe` RPC every 5 minutes.
+- The misconfiguration breaker needs at least 3 executions in one scan.
+  With one or two active executions, a wrong namespace is only stopped by
+  the 60 s confirmation, and only if the configuration is fixed within
+  that window.
+- Not every Temporal failure can be recovered automatically: completed or
+  unknown workflows need a human.

@@ -27,6 +27,7 @@ Owner:
 - execution:read
 - execution:cancel
 - execution:approve
+- execution:reconcile (L4.5, ADR-023: end an execution whose orchestration workflow is gone; separate from cancel)
 - audit:read
 
 Operator:

@@ -44,6 +44,9 @@ All rows were re-run on 2026-11-30 after the approval decision atomicity change 
 | Lint (ESLint 10, L4.2) | `npm run lint` exit 0: 211 files inspected (contracts 8, api 115, web 78, worker-runtime 6, root scripts + config 4), 0 errors, 0 warnings. Gate verified: deliberate violations in disposable files → exit 1, both reported; workspace without a `lint` script → exit 1; ignored/empty target → exit 2. Before L4.2 `npm run lint` linted nothing (see below) |
 | L4.3 (2026-12-01) | `apps/api` unit + integration: 343 / 343 passed (25 files). Of these, 33 are new: 21 unit (attention rules, error mapping, backoff, config validation, worker summary logging) and 12 integration (10 approval L4.3, 1 real-Temporal missing-workflow, 1 migration CHECK). The 10 L4.3 approval tests were also run 3× in a row, all passing. Contracts 20 / 20, worker-runtime 25 / 25, web 60 / 60. `npm run lint` and `npm run typecheck` exit 0. Full-stack smoke and Playwright were not re-run |
 | L4.3 live check (isolated API + worker, throwaway database, separate Temporal namespace) | 17 / 18 checks as planned. Passing: Temporal workflow terminated while waiting → approve 200 in 58 ms; listed `WORKFLOW_UNAVAILABLE`; health component down with overall `degraded`, `/health` ok, `control-plane-worker` up; one audit event; retry `in_progress`, then `failed WORKFLOW_UNAVAILABLE`; decision unchanged; a normal approval was delivered and its execution COMPLETED. Structured log events were present with correlation fields, and no comment or secret appeared. The failed check was the cancel assumption: cancel was accepted, the execution stuck in `CANCELLING`, and the decision became "not needed". The docs were corrected |
+| L4.4 (2026-12-01) | `apps/api` unit + integration: 368 / 368 passed (26 files). Of these, 25 are new: 22 reconciliation integration tests on real PostgreSQL (run 3× in a row, all passing), 2 real-Temporal lifecycle tests plus a `cancelled` assertion, and 1 worker-tick unit test. Contracts 20 / 20, worker-runtime 25 / 25, web 60 / 60. `npm run lint`, `npm run typecheck` and `typecheck:e2e` exit 0 |
+| Full-stack smoke and Playwright, after L4.3 + L4.4 (dev stack, migration 0004 applied, API and worker restarted) | smoke 35 / 35 passed; Playwright 13 / 13 passed (`--forbid-only`, Chromium) |
+| L4.4 on the dev database (with the owner's approval) | Two executions had been WAITING_FOR_APPROVAL since 2026-11-29 and their workflows were not found in Temporal. The first worker scan reported them `not_found_unconfirmed`; the scan after the 5-min recheck marked both FAILED (`ORCHESTRATION_WORKFLOW_UNAVAILABLE`), with 2 × lost / failed / reconciled audit events. Their approval requests stayed PENDING, and their signals stayed undelivered. 0 active executions remain |
 | Builds | all workspaces build; web bundle warning (640 kB single chunk) |
 | Migration tests | fresh database (idempotent, columns match the module schemas, revision ≥ 1 enforced), upgrade of a pre-0002 database holding drafts and published versions (all get revision 1), and (L4) upgrade of a pre-0003 database holding approvals in every status (earlier decisions marked delivered, decider check enforced) |
 
@@ -152,6 +155,44 @@ Files: `signal-delivery.ts`, `approvals.service.ts`, `approvals.controller.ts`, 
   - Manual procedure: `docs/FAILURE_HANDLING.md` §8.
 - **Signal payload hardening.** The payload is now built field by field, so correlation data (workflowId, attempt) can never reach Temporal.
 
+## Orchestration reconciliation (L4.4, 2026-12-01; ADR-023 Proposed)
+
+**Problem.** The interpreter workflow is the only thing that finishes an execution. When the workflow disappeared (terminated, dev server restarted, retention, or an interpreter failure outside its handling), the execution stayed active forever. The L4.3 live check showed a cancel of such an execution stuck in `CANCELLING` forever.
+
+**What changed.**
+
+Files: `execution-reconciliation.service.ts` (new), `execution-control.service.ts`, `temporal-gateway.ts` / `temporal-client.gateway.ts`, `execution.controller.ts`, the worker tick, and contracts. No migration and no new execution state.
+
+- **Evidence.** `TemporalGateway.describeWorkflow` maps Temporal's status to `running`, `completed`, `failed`, `cancelled`, `terminated`, `timed_out`, `continued_as_new` or `unknown`.
+  - It returns `not_found` only for Temporal's `WorkflowNotFoundError`.
+  - Any other error is a 503, which counts as uncertain.
+- **Transition.** `ExecutionControlService.failOrphanedExecution` takes the execution row lock and re-reads the status. If the execution is already terminal, it writes nothing and audits `execution.reconciliation_skipped`. Otherwise, in one transaction, it:
+  - moves the execution to FAILED with the new failure category `ORCHESTRATION_WORKFLOW_UNAVAILABLE` and a fixed reason;
+  - fails the current step;
+  - writes audit `execution.orchestration_workflow_lost`, `execution.failed` and `execution.reconciled`;
+  - sends one notification.
+
+  The category is not in `RUNTIME_FAILURE_CATEGORIES`, so the untrusted Worker Runtime cannot report it.
+- **Rules** (`ExecutionReconciliationService`):
+
+  | Workflow state | Result |
+  |---|---|
+  | terminated, failed, timed_out, or cancelled without a ForgeOps cancel | FAILED |
+  | cancelled while the execution is CANCELLING | CANCELLED (existing `markCancelled`) |
+  | completed, continued_as_new, unknown | unchanged; deferred and audited once |
+  | not_found | FAILED only after a second answer ≥ 60 s later; never when ≥ 3 executions and ≥ half of one scan are missing (suspected misconfiguration) |
+  | Temporal unreachable | unchanged; logged |
+- **Trigger.** The Control Plane Worker's existing 15 s tick runs the scan after approval redelivery:
+  - only active executions with a workflow id that have been idle ≥ 2 min;
+  - at most 20 per run;
+  - each execution at most every 5 min, per process.
+
+  Owners can also call `POST /executions/:id/reconcile` (permission `execution:reconcile`).
+- **Approvals.** Reconciliation never touches approval rows:
+  - APPROVED and REJECTED decisions are kept, and a PENDING request stays PENDING.
+  - The signal is not marked delivered by reconciliation. The next delivery attempt records it as "not needed", through the existing L4 path.
+- **Docs.** `docs/adr/023-orchestration-reconciliation.md` (Proposed), `FAILURE_HANDLING.md` §8–9, `API_DESIGN.md` §5, `EXECUTION_STATE_MACHINE.md` §3.
+
 ## Known issues and technical debt
 
 - The builder seeds its state once from the cached workflow; if the cache is stale when it opens, the first save is a (safe) 409 instead of showing the newer draft up front. Edits typed while "Load latest draft" is in flight are replaced by the loaded draft.
@@ -164,7 +205,12 @@ Files: `signal-delivery.ts`, `approvals.service.ts`, `approvals.controller.ts`, 
 - Audit `action` filter is exact match only.
 - Lint is syntax-level only (not type-aware): rules such as `no-floating-promises` are not enforced. `eslint-plugin-react-hooks` 7 brings Babel into the dev dependencies (React Compiler analysis); only its two classic hook rules are enabled.
 - Approval signal redelivery runs only inside the Control Plane Worker process. If that process is down, signals wait (the approval timer's record check still applies the decision, at the latest when the approval times out). Since L4.3 the backlog is visible (`approval-signal-delivery` health component, `GET /approvals/signal-deliveries`, worker summary logs), but nothing pushes an alert.
-- A decision whose execution is still marked WAITING_FOR_APPROVAL but whose Temporal workflow no longer exists (for example after the in-memory dev server restarted) fails every attempt with `EXECUTION_NOT_ACTIVE` and is retried every 5 min indefinitely; nothing marks it as given up.
+- An execution whose Temporal workflow is gone, for example after the in-memory dev server restarted:
+  - It is ended as FAILED (`ORCHESTRATION_WORKFLOW_UNAVAILABLE`) by orchestration reconciliation (L4.4; ADR-023 is still Proposed).
+  - An undelivered decision for it is then recorded as "not needed".
+  - Detection needs the Control Plane Worker, or an Owner with `execution:reconcile`. It takes up to about 5 min for a terminated workflow and about 10 min for one that is not found.
+  - A completed or unknown workflow is only reported, never auto-failed.
+  - With fewer than 3 active executions the misconfiguration breaker cannot trigger (`docs/FAILURE_HANDLING.md` §9).
 - When Temporal is down or slow, an execution resumes up to roughly 10 s (minimum age) + 15 s (scan interval) after Temporal is back, longer once the backoff has grown (up to 5 min between attempts). The approve / reject response itself no longer waits (L4.1).
 - After an approve / reject 200 the execution may still show WAITING_FOR_APPROVAL for a moment; clients must not read the 200 as "execution resumed".
 - A client that retries a decision after its own timeout gets 409 `APPROVAL_ALREADY_DECIDED` (with `details.status`), not a replayed 200.

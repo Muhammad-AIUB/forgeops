@@ -68,6 +68,11 @@ export const FAILURE_CATEGORIES = [
   'APPROVAL_REJECTED',
   'APPROVAL_TIMED_OUT',
   'CANCELLED',
+  /**
+   * The execution's Temporal workflow was terminated, failed outside the interpreter, or no longer exists,
+   * so nothing can finish the execution; set only by orchestration reconciliation (ADR-023).
+   */
+  'ORCHESTRATION_WORKFLOW_UNAVAILABLE',
 ] as const;
 export type FailureCategory = (typeof FAILURE_CATEGORIES)[number];
 

@@ -114,6 +114,49 @@ Discard — `DELETE /workflows/:id/draft?draftId=<id>&expectedRevision=3`:
 - POST /api/v1/workflows/:id/executions
 - GET /api/v1/executions/:id
 - POST /api/v1/executions/:id/cancel
+- POST /api/v1/executions/:id/reconcile
+
+### Reconciling an execution (ADR-023, proposed)
+
+`POST /api/v1/executions/:id/reconcile` inspects the execution's
+orchestration workflow now and applies the same rules as the Control Plane
+Worker's automatic scan.
+
+- **Access:** Owners only, through the dedicated permission
+  `execution:reconcile` (L4.5). `execution:cancel` alone does not grant it.
+  CSRF header required. No body.
+- **Response:** 200 `ExecutionReconciliationDto` with these fields:
+  - `outcome`:
+    - `reconciled_failed`: FAILED with category
+      `ORCHESTRATION_WORKFLOW_UNAVAILABLE`;
+    - `reconciled_cancelled`: the workflow was cancelled after a ForgeOps
+      cancel;
+    - `already_terminal`;
+    - `workflow_running`;
+    - `deferred`.
+  - `workflowState`: `running`, `completed`, `failed`, `cancelled`,
+    `terminated`, `timed_out`, `continued_as_new`, `not_found` or
+    `unknown`; `null` if the workflow could not be inspected.
+  - `deferReason`:
+    - `TEMPORAL_UNAVAILABLE`
+    - `NOT_STARTED`
+    - `NOT_FOUND_UNCONFIRMED`: run again at least 60 s later;
+    - `SUSPECTED_MISCONFIGURATION`
+    - `WORKFLOW_COMPLETED`
+    - `UNKNOWN_STATUS`
+  - `executionStatus`
+  - `manualInterventionRequired`: true for `WORKFLOW_COMPLETED`,
+    `UNKNOWN_STATUS` and `SUSPECTED_MISCONFIGURATION`.
+  - `detail`
+- **Guarantees:**
+  - It never starts a workflow.
+  - It never changes an approval decision.
+  - It never fails an execution because of a Temporal outage.
+- **Audit:** every outcome is audited (`execution.reconciled`,
+  `execution.reconciliation_skipped` or `execution.reconciliation_deferred`)
+  with the Owner as actor.
+- **Errors:** 403 `FORBIDDEN`, 404 `EXECUTION_NOT_FOUND`.
+- **Privacy:** no Temporal identifiers or error text in the response.
 
 ### Starting an execution (ADR-005)
 

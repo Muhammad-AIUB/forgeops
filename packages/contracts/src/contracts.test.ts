@@ -4,6 +4,7 @@ import {
   canonicalJson,
   canTransitionExecution,
   hasPermission,
+  PERMISSIONS,
   validateWorkflowDefinition,
   effectiveApprovalRequired,
   findActivity,
@@ -33,6 +34,14 @@ describe('permissions', () => {
     expect(hasPermission('OPERATOR', 'execution:start')).toBe(true);
     expect(hasPermission('OPERATOR', 'member:manage')).toBe(false);
     expect(hasPermission('OPERATOR', 'audit:read')).toBe(false);
+  });
+
+  it('grants the dedicated execution:reconcile permission to Owners only (L4.5)', () => {
+    expect(hasPermission('OWNER', 'execution:reconcile')).toBe(true);
+    expect(hasPermission('OPERATOR', 'execution:reconcile')).toBe(false);
+    // Independent of cancellation: it is its own permission, not derived from execution:cancel.
+    expect(PERMISSIONS.filter((p) => p === 'execution:reconcile')).toHaveLength(1);
+    expect(hasPermission('OPERATOR', 'execution:cancel')).toBe(false);
   });
 });
 

@@ -1,5 +1,6 @@
 import type { SignalDeliverySummaryDto } from '@forgeops/contracts';
 import type { RedeliveryResult } from '../../modules/approvals/approvals.service';
+import type { ReconciliationRunResult } from '../../modules/execution/execution-reconciliation.service';
 
 /** How often the Control Plane Worker looks for committed approval decisions whose signal is undelivered. */
 export const APPROVAL_SIGNAL_REDELIVERY_INTERVAL_MS = 15_000;
@@ -17,6 +18,11 @@ export interface RedeliveryLoopOptions {
   /** Delivery state read after each run, for the structured summary log (L4.3). */
   summarize?: () => Promise<SignalDeliverySummaryDto>;
   summaryRepeatMs?: number;
+  /**
+   * Orchestration reconciliation (ADR-023), run on the same tick after redelivery so no second polling loop
+   * exists. It throttles itself per execution; a failing run is logged and retried on the next tick.
+   */
+  reconcile?: () => Promise<ReconciliationRunResult>;
 }
 
 /**
@@ -40,6 +46,7 @@ export function startApprovalSignalRedelivery(
     intervalMs = APPROVAL_SIGNAL_REDELIVERY_INTERVAL_MS,
     summarize,
     summaryRepeatMs = APPROVAL_SIGNAL_SUMMARY_REPEAT_MS,
+    reconcile,
   } = typeof options === 'number' ? { intervalMs: options } : options;
   let running = false;
   let lastAttention = 0;
@@ -83,6 +90,18 @@ export function startApprovalSignalRedelivery(
     lastPending = s.pending;
   };
 
+  const reconcileOnce = async (): Promise<void> => {
+    if (!reconcile) return;
+    try {
+      const r = await reconcile();
+      if (r.reconciledFailed + r.reconciledCancelled + r.alreadyTerminal > 0 || r.suspectedMisconfiguration) {
+        logger.warn({ event: 'execution_reconciliation.run', ...r }, 'Orchestration reconciliation changed or flagged executions');
+      }
+    } catch {
+      logger.warn({ event: 'execution_reconciliation.run_failed' }, 'Orchestration reconciliation run failed; retrying on the next tick');
+    }
+  };
+
   const tick = async (): Promise<void> => {
     if (running) return;
     running = true;
@@ -98,6 +117,7 @@ export function startApprovalSignalRedelivery(
     } finally {
       try {
         await report();
+        await reconcileOnce();
       } finally {
         running = false;
       }

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SignalDeliverySummaryDto } from '@forgeops/contracts';
+import type { ReconciliationRunResult } from '../../modules/execution/execution-reconciliation.service';
 import { startApprovalSignalRedelivery } from './approval-signal-redelivery';
 
 describe('startApprovalSignalRedelivery', () => {
@@ -109,6 +110,50 @@ describe('startApprovalSignalRedelivery', () => {
       await vi.advanceTimersByTimeAsync(1_000);
       expect(log.log).toHaveBeenCalledTimes(1);
       expect(redeliver).toHaveBeenCalledTimes(4);
+      stop();
+    });
+  });
+
+  describe('orchestration reconciliation on the same tick (ADR-023)', () => {
+    const run = (over: Partial<ReconciliationRunResult> = {}): ReconciliationRunResult => ({
+      checked: 0,
+      reconciledFailed: 0,
+      reconciledCancelled: 0,
+      running: 0,
+      deferred: 0,
+      alreadyTerminal: 0,
+      suspectedMisconfiguration: false,
+      temporalUnavailable: false,
+      ...over,
+    });
+
+    it('runs after redelivery on every tick, logs only runs that changed or flagged something, and survives failures', async () => {
+      const order: string[] = [];
+      const redeliver = vi.fn(async () => (order.push('redeliver'), none));
+      const reconcile = vi
+        .fn()
+        .mockImplementationOnce(async () => (order.push('reconcile'), run({ checked: 2, running: 2 })))
+        .mockImplementationOnce(async () => (order.push('reconcile'), run({ checked: 1, reconciledFailed: 1 })))
+        .mockRejectedValueOnce(new Error('database down'))
+        .mockImplementation(async () => run({ checked: 3, deferred: 3, suspectedMisconfiguration: true }));
+      const log = logger();
+      const stop = startApprovalSignalRedelivery(redeliver, log, { intervalMs: 1_000, reconcile });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(order).toEqual(['redeliver', 'reconcile']);
+      expect(log.warn).not.toHaveBeenCalled(); // nothing changed
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(log.warn).toHaveBeenLastCalledWith(
+        expect.objectContaining({ event: 'execution_reconciliation.run', reconciledFailed: 1 }),
+        expect.stringContaining('changed or flagged'),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(log.warn).toHaveBeenLastCalledWith({ event: 'execution_reconciliation.run_failed' }, expect.any(String));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(log.warn).toHaveBeenLastCalledWith(expect.objectContaining({ suspectedMisconfiguration: true }), expect.any(String));
+      expect(redeliver).toHaveBeenCalledTimes(4);
+      expect(reconcile).toHaveBeenCalledTimes(4);
       stop();
     });
   });
