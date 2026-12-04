@@ -30,8 +30,8 @@ Facts that matter for hosting:
 
 | Component | Runtime requirement | Public/private | Deployment target | Cost | Status |
 |---|---|---|---|---|---|
-| Web | Static + SPA fallback | Public | Vercel (Hobby) — config in `apps/web/vercel.json` | $0 | **Deployable**, but blocked today by (a) Vercel no longer building Node.js 20 (repo pins Node 20, §6) and (b) no Vercel login on this machine. Useless without an API. |
-| API | Node.js + TCP PostgreSQL + Temporal gRPC client, same-origin with SPA | Public | Vercel Function (zero-config NestJS) is plausible; not yet built or tested (spike E1/E9 not run) | $0 on Hobby (non-commercial use only) | **Blocked**: needs a reachable PostgreSQL and Temporal; a Vercel entry point is not written; Node 20 runtime rejected by Vercel. |
+| Web | Static + SPA fallback | Public | Vercel (Hobby) — config in `apps/web/vercel.json` | $0 | **Deployable**, but blocked today by the missing Vercel login on this machine (§6). The Node.js 20 blocker is resolved: the repository moved to Node.js 24 on 2026-12-04. Useless without an API. |
+| API | Node.js + TCP PostgreSQL + Temporal gRPC client, same-origin with SPA | Public | Vercel Function (zero-config NestJS) is plausible; not yet built or tested (spike E1/E9 not run) | $0 on Hobby (non-commercial use only) | **Blocked**: needs a reachable PostgreSQL and Temporal; a Vercel entry point is not written. |
 | PostgreSQL | Persistent DB | Private | Neon Free is the best $0 candidate (no card) | $0 | **Conditionally possible**: Neon Free gives 100 CU-h/month; an always-awake worker tick keeps compute on (~0.25 CU × 730 h ≈ 182 CU-h, **estimate**), so compute would be suspended mid-month. Not provisioned. |
 | Temporal | Durable orchestration | Private | Temporal Cloud (card + paid usage) or self-hosted (needs an always-on host with persistent disk) | **> $0** | **BLOCKED** |
 | Control Plane Worker | Always-on process, outbound gRPC | Private | Vercel Daemons (beta; Hobby quota lasts ~9–17 days/month; receives the deployment's env vars) or a paid/card-requiring container host | **> $0** for a whole month | **BLOCKED** |
@@ -97,7 +97,7 @@ Failure and recovery: API restarts are stateless; worker restarts resume from Te
 1. **Temporal service** — no $0, card-free, always-on option (§4).
 2. **Control Plane Worker** — needs an always-on process for the whole month; the only card-free candidate (Vercel Daemons Hobby) stops after ~9–17 days.
 3. **Worker Runtime** — needs a private inbound endpoint with TLS and its own secret scope; no $0 host offers it; ADR-021 §4.1 forbids plain HTTP off localhost, and its key management/TTL/replay questions (ADR-021 §7) are still open.
-4. **Vercel build itself** — the repository pins Node.js 20 (`.nvmrc`, `engines`), which Vercel no longer builds. Moving to Node.js 22 or 24 is an owner decision (`VERCEL_FIRST_SPIKE_PLAN.md` S0 already flagged it) and must be proven by the full CI suite.
+4. ~~**Vercel build itself**~~ — **resolved 2026-12-04.** The repository now pins Node.js 24 (`.nvmrc` 24.23.0, `engines.node` `24.x`). Node.js 24 was chosen over 22 because 22 reaches end of life on 2027-04-30 while 24 is supported until 2028-04-30 (Node.js release schedule), and Vercel builds 22.x, 24.x and 26.x. Verified locally on Node 24.23.0 (lint, typecheck, unit tests, integration tests, production build); CI result is recorded in `IMPLEMENTATION_PROGRESS.md`.
 5. **Vercel access** — the Vercel CLI on this machine is not logged in; the owner must log in (credentials are never entered by the assistant).
 6. **API on Vercel** — no Vercel Function entry point exists yet, and spike E1/E9 (NestJS on Vercel, Neon from a Function) has not been run. Fire-and-forget post-commit signals would need `waitUntil` on Vercel (the outbox keeps it correct, only slower).
 

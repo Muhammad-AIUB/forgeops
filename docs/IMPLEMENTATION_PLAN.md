@@ -6,7 +6,7 @@ This plan turns the accepted ADRs (001–022) into code. It does not change any 
 
 ## 1. Repository layout
 
-npm workspaces (npm is the package manager already used in this repository; Node.js 20.20 baseline).
+npm workspaces (npm is the package manager already used in this repository; Node.js 24 baseline since 2026-12-04, previously 20.20).
 
 ```
 apps/
@@ -37,7 +37,7 @@ orchestration/              Temporal client adapter (used only by Execution), in
 
 Module rules (ADR-002, ADR-003, ADR-022): each module owns its tables and Drizzle schema file; no cross-module foreign keys; cross-module calls go through the other module's exported service (its public interface), never its repository or tables.
 
-## 2. Technology versions (Node 20 compatible)
+## 2. Technology versions (Node 24)
 
 | Area | Choice |
 |---|---|
@@ -51,7 +51,7 @@ Module rules (ADR-002, ADR-003, ADR-022): each module owns its tables and Drizzl
 | Frontend | React 19, Vite 8, React Router 7, TanStack Query 5, Tailwind CSS 4, lucide-react |
 | Tests | Vitest 4 (+ `unplugin-swc` for Nest decorators), `@temporalio/testing`, Testcontainers 11.14.0 PostgreSQL, Playwright (ADR-018), Testing Library + jsdom 26 |
 
-Versions that require Node 22 (Vitest 5, React Router 8, jsdom 27+, nestjs-pino 5) are not used.
+The runtime moved from Node.js 20 (end of life 2026-04-30, no longer built by Vercel) to Node.js 24 on 2026-12-04. Package upgrades that the old Node 20 pin ruled out (Vitest 5, React Router 8, jsdom 27+, nestjs-pino 5) are now possible but were **not** made in that change; each needs its own upgrade and test run.
 
 ## 3. Roles and permissions
 

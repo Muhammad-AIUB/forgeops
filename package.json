@@ -10,7 +10,7 @@
     "apps/worker-runtime"
   ],
   "engines": {
-    "node": ">=20.19.0 <21"
+    "node": "24.x"
   },
   "scripts": {
     "build": "npm run build -w @forgeops/contracts && npm run build -w @forgeops/api -w @forgeops/worker-runtime -w @forgeops/web",
