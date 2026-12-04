@@ -7,6 +7,8 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { executions, executionSteps, type ExecutionRow } from './execution.schema';
 
 export type CancellationListener = (executionId: string) => Promise<void>;
+/** Called after an execution reached a terminal state (COMPLETED, FAILED, CANCELLED, TIMED_OUT). */
+export type TerminalListener = (executionId: string) => Promise<void>;
 
 export function executionNotFound(): AppError {
   return AppError.notFound('Execution', 'EXECUTION_NOT_FOUND');
@@ -34,6 +36,7 @@ export interface SettleStepsOptions {
 export class ExecutionStateStore {
   private readonly logger = new Logger(ExecutionStateStore.name);
   private readonly cancellationListeners: CancellationListener[] = [];
+  private readonly terminalListeners: TerminalListener[] = [];
 
   constructor(
     @Inject(DRIZZLE) readonly db: Database,
@@ -128,6 +131,24 @@ export class ExecutionStateStore {
 
   onCancellation(listener: CancellationListener): void {
     this.cancellationListeners.push(listener);
+  }
+
+  onTerminal(listener: TerminalListener): void {
+    this.terminalListeners.push(listener);
+  }
+
+  /**
+   * Runs after a terminal transition has committed (L4.5). A failing listener is logged and never undoes the
+   * transition; listeners must therefore be backed by their own retry (Approvals' terminal-approval sweep).
+   */
+  async runTerminalListeners(executionId: string): Promise<void> {
+    for (const listener of this.terminalListeners) {
+      try {
+        await listener(executionId);
+      } catch (err) {
+        this.logger.warn({ executionId, code: err instanceof AppError ? err.code : 'UNKNOWN' }, 'Terminal-execution listener failed; it will be retried');
+      }
+    }
   }
 
   /** Runs after the cancellation commit; a failing listener is logged, never undoes the cancellation. */

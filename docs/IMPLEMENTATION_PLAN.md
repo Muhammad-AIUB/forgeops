@@ -61,7 +61,7 @@ Extends `SECURITY_DESIGN.md` §3 for the ADR-022 modules and the brief's team/se
 |---|---|---|
 | `workflow:read`, `execution:start`, `execution:read`, `project:read`, `activity:read`, `system:read` | ✓ | ✓ |
 | `workflow:create`, `workflow:edit` (includes publish, archive, duplicate) | ✓ | |
-| `execution:cancel`, `execution:approve`, `audit:read` | ✓ | |
+| `execution:cancel`, `execution:approve`, `execution:reconcile` (L4.5), `audit:read` | ✓ | |
 | `project:manage`, `member:manage`, `settings:manage` | ✓ | |
 
 Every user may read and update their own profile, change their own password and read their own notifications. Approval rules from ADR-009 apply unchanged (approver ≠ initiator; Owners only). The last active Owner cannot be demoted or deactivated.

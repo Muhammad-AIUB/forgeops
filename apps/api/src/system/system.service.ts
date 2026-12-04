@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import { ACTIVITY_REGISTRY, REGISTRY_VERSION, type ComponentHealthDto, type SystemHealthDto, type SystemInfoDto } from '@forgeops/contracts';
 import { APP_CONFIG, type AppConfig } from '../common/config/config';
 import { DRIZZLE, type Database } from '../common/database/database.module';
+import { ApprovalsService } from '../modules/approvals/approvals.service';
 import { TemporalGateway } from '../modules/execution/temporal/temporal-gateway';
 import { overallHealth, safeDetail } from './system-health';
 
@@ -20,15 +21,17 @@ export class SystemService {
     @Inject(DRIZZLE) private readonly db: Database,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly gateway: TemporalGateway,
+    private readonly approvals: ApprovalsService,
   ) {}
 
   async health(): Promise<SystemHealthDto> {
-    const [database, orchestration, workerRuntime] = await Promise.all([
+    const [database, orchestration, workerRuntime, signalDelivery] = await Promise.all([
       this.checkDatabase(),
       this.checkOrchestration(),
       this.checkWorkerRuntime(),
+      this.checkApprovalSignalDelivery(),
     ]);
-    const components = [database, ...orchestration, workerRuntime, this.checkRegistry()];
+    const components = [database, ...orchestration, workerRuntime, this.checkRegistry(), signalDelivery];
     return { status: overallHealth(components), components };
   }
 
@@ -96,6 +99,39 @@ export class SystemService {
     }
   }
 
+  /**
+   * Approval signal delivery (L4.3), reported separately from process liveness: `down` only when a committed
+   * decision needs operator attention (stuck, repeatedly failing or its workflow is gone), which makes the
+   * overall status `degraded`, never `unhealthy`. Decisions still retrying normally are `up`.
+   */
+  private async checkApprovalSignalDelivery(): Promise<ComponentHealthDto> {
+    const started = Date.now();
+    try {
+      const s = await this.approvals.getSignalDeliverySummary();
+      const latency = Date.now() - started;
+      const oldest = s.oldestPendingAgeSeconds === null ? '' : `; oldest ${formatAge(s.oldestPendingAgeSeconds)}`;
+      if (s.attention > 0) {
+        const reasons = [
+          s.workflowUnavailable > 0 ? `${s.workflowUnavailable} workflow unavailable` : null,
+          s.stuck > 0 ? `${s.stuck} stuck` : null,
+          s.repeatedFailures > 0 ? `${s.repeatedFailures} repeatedly failing` : null,
+        ].filter(Boolean);
+        return component(
+          'approval-signal-delivery',
+          'down',
+          `${s.attention} approval decision(s) need operator attention (${reasons.join(', ')}); ${s.pending} undelivered${oldest}`,
+          latency,
+        );
+      }
+      return s.pending > 0
+        ? component('approval-signal-delivery', 'up', `${s.pending} approval decision(s) awaiting delivery, retrying normally${oldest}`, latency)
+        : component('approval-signal-delivery', 'up', 'All committed approval decisions delivered', latency);
+    } catch (err) {
+      this.logger.warn({ err }, 'Approval signal delivery health check failed');
+      return component('approval-signal-delivery', 'unknown', 'Approval signal delivery state could not be read', null);
+    }
+  }
+
   private checkRegistry(): ComponentHealthDto {
     const available = ACTIVITY_REGISTRY.filter((a) => a.availability.status === 'available').length;
     return REGISTRY_VERSION && ACTIVITY_REGISTRY.length > 0
@@ -107,6 +143,12 @@ export class SystemService {
         )
       : component('activity-registry', 'down', 'Activity Registry is not loaded', null);
   }
+}
+
+function formatAge(seconds: number): string {
+  if (seconds < 120) return `${seconds} s`;
+  if (seconds < 2 * 3600) return `${Math.floor(seconds / 60)} min`;
+  return `${Math.floor(seconds / 3600)} h`;
 }
 
 function component(

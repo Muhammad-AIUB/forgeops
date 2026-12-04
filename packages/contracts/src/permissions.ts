@@ -13,6 +13,8 @@ export const PERMISSIONS = [
   'execution:read',
   'execution:cancel',
   'execution:approve',
+  /** Orchestration reconciliation (ADR-023): end an execution whose workflow is gone. Owners only. */
+  'execution:reconcile',
   'audit:read',
   'project:read',
   'project:manage',

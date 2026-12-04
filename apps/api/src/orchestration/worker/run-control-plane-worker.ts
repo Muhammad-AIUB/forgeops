@@ -5,6 +5,7 @@ import { Logger as PinoLogger } from 'nestjs-pino';
 import { CONTROL_PLANE_TASK_QUEUE } from '@forgeops/contracts';
 import type { AppConfig } from '../../common/config/config';
 import { ApprovalsService } from '../../modules/approvals/approvals.service';
+import { ExecutionReconciliationService } from '../../modules/execution/execution-reconciliation.service';
 import { ControlPlaneActivities, createActivityHandlers } from '../activities/control-plane.activities';
 import { startApprovalSignalRedelivery } from './approval-signal-redelivery';
 import { ControlPlaneWorkerModule } from './control-plane-worker.module';
@@ -48,7 +49,12 @@ export async function runControlPlaneWorker(config: AppConfig): Promise<void> {
     });
     logger.log(`Control Plane Worker polling task queue "${CONTROL_PLANE_TASK_QUEUE}" in namespace "${config.TEMPORAL_NAMESPACE}"`);
     const approvals = app.get(ApprovalsService);
-    const stopRedelivery = startApprovalSignalRedelivery(() => approvals.redeliverPendingDecisions(), logger);
+    const reconciliation = app.get(ExecutionReconciliationService);
+    const stopRedelivery = startApprovalSignalRedelivery(() => approvals.redeliverPendingDecisions(), logger, {
+      summarize: () => approvals.getSignalDeliverySummary(),
+      reconcile: () => reconciliation.reconcileOrphanedExecutions(),
+      cleanupApprovals: () => approvals.cancelPendingForTerminalExecutions(),
+    });
     try {
       await worker.run();
     } finally {

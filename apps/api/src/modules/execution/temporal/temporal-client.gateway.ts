@@ -8,6 +8,7 @@ import {
   temporalWorkflowIdFor,
   type ComponentHealthDto,
   type ExecutionSnapshot,
+  type OrchestrationWorkflowState,
 } from '@forgeops/contracts';
 import { APP_CONFIG, type AppConfig } from '../../../common/config/config';
 import { AppError } from '../../../common/errors/app-error';
@@ -24,6 +25,17 @@ const HEALTH_DEADLINE_MS = 3_000;
  * well inside the approval redelivery backoff, so attempts on the same decision do not overlap.
  */
 const SIGNAL_DEADLINE_MS = 5_000;
+/** Temporal workflow execution status → ForgeOps lifecycle name (ADR-023). PAUSED is still open. */
+const WORKFLOW_STATE_BY_STATUS: Partial<Record<string, OrchestrationWorkflowState>> = {
+  RUNNING: 'running',
+  PAUSED: 'running',
+  COMPLETED: 'completed',
+  FAILED: 'failed',
+  CANCELLED: 'cancelled',
+  TERMINATED: 'terminated',
+  TIMED_OUT: 'timed_out',
+  CONTINUED_AS_NEW: 'continued_as_new',
+};
 /** temporal.api.enums.v1 values (numeric, to avoid a direct dependency on @temporalio/proto). */
 const TASK_QUEUE_KIND_NORMAL = 1;
 const TASK_QUEUE_TYPE_WORKFLOW = 1;
@@ -78,6 +90,20 @@ export class TemporalClientGateway extends TemporalGateway implements OnApplicat
       );
     } catch (err) {
       throw this.toAppError(err, 'signalApprovalDecision');
+    }
+  }
+
+  async describeWorkflow(executionId: string): Promise<OrchestrationWorkflowState> {
+    const { client, connection } = await this.connect();
+    try {
+      const description = await connection.withDeadline(Date.now() + HEALTH_DEADLINE_MS, () =>
+        client.workflow.getHandle(temporalWorkflowIdFor(executionId)).describe(),
+      );
+      return WORKFLOW_STATE_BY_STATUS[description.status.name] ?? 'unknown';
+    } catch (err) {
+      // Definite answer from Temporal; NamespaceNotFound, deadlines and connection errors stay uncertain.
+      if (err instanceof WorkflowNotFoundError) return 'not_found';
+      throw this.toAppError(err, 'describeWorkflow');
     }
   }
 

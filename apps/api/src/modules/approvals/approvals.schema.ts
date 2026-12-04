@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { boolean, check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
-import { APPROVAL_STATUSES, RISK_LEVELS } from '@forgeops/contracts';
+import { APPROVAL_STATUSES, RISK_LEVELS, SIGNAL_DELIVERY_ERRORS } from '@forgeops/contracts';
 
 /**
  * Approvals module table (ADR-007, ADR-009). One request per execution step; one decision only.
@@ -44,6 +44,11 @@ export const approvalRequests = pgTable(
     signalAttempts: integer('signal_attempts').notNull().default(0),
     /** When the latest attempt was claimed; with `signalAttempts` it sets the redelivery backoff. */
     signalLastAttemptAt: timestamp('signal_last_attempt_at', { withTimezone: true }),
+    /**
+     * Stable code of the latest failed attempt (L4.3), NULL if no attempt has failed. Kept after a later
+     * success as history; only undelivered rows are reported. Never Temporal error text.
+     */
+    signalLastError: text('signal_last_error', { enum: SIGNAL_DELIVERY_ERRORS }),
   },
   (t) => [
     uniqueIndex('approval_requests_execution_step_uq').on(t.executionId, t.stepId),
@@ -54,6 +59,10 @@ export const approvalRequests = pgTable(
       .where(sql`${t.status} in ('APPROVED', 'REJECTED') and ${t.signalDeliveredAt} is null`),
     // A human decision always names its decider.
     check('approval_requests_decided_by_check', sql`${t.status} not in ('APPROVED', 'REJECTED') or ${t.decidedBy} is not null`),
+    check(
+      'approval_requests_signal_last_error_check',
+      sql`${t.signalLastError} is null or ${t.signalLastError} in ('TEMPORAL_UNAVAILABLE', 'WORKFLOW_UNAVAILABLE', 'EXECUTION_NOT_FOUND', 'UNKNOWN')`,
+    ),
   ],
 );
 

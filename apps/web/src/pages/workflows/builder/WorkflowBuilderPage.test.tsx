@@ -82,6 +82,8 @@ describe('WorkflowBuilderPage', () => {
     await user.click(screen.getByRole('button', { name: 'Move step 3 up' }));
     expect(names()).toEqual(['Step 1: Log message', 'Step 2: Compute checksum', 'Step 3: Wait']);
     expect(screen.getByRole('button', { name: 'Move step 1 up' })).toBeDisabled();
+    // A move focuses the moved step on the next animation frame; wait for it so it cannot steal focus below.
+    await waitFor(() => expect(within(stepList()).getByRole('button', { name: /^Step 2: Compute checksum/ })).toHaveFocus());
 
     // Keyboard: Alt+ArrowDown on the focused first step moves it down.
     within(stepList()).getByRole('button', { name: /^Step 1: Log message/ }).focus();

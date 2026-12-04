@@ -79,6 +79,21 @@ describe('database migrations', () => {
     await expect(pool.query(`update workflow_versions set definition = '{"steps":[1]}'`)).rejects.toThrow(/immutable/);
   });
 
+  it('stores only known approval signal error codes (L4.3)', async () => {
+    const { rows } = await pool.query<{ id: string; signal_last_error: string | null }>(
+      `insert into approval_requests (execution_id, workflow_id, workflow_name, version_number, step_id, step_name, activity_type, risk, simulated, step_inputs, requested_by, expires_at)
+       values (gen_random_uuid(), gen_random_uuid(), 'wf', 1, 's', 'S', 'core.log-message', 'low', true, '{}', gen_random_uuid(), now())
+       returning id, signal_last_error`,
+    );
+    expect(rows[0]!.signal_last_error).toBeNull();
+    for (const code of ['TEMPORAL_UNAVAILABLE', 'WORKFLOW_UNAVAILABLE', 'EXECUTION_NOT_FOUND', 'UNKNOWN']) {
+      await pool.query(`update approval_requests set signal_last_error = $2 where id = $1`, [rows[0]!.id, code]);
+    }
+    await expect(
+      pool.query(`update approval_requests set signal_last_error = 'connect ECONNREFUSED 10.0.0.5:7233' where id = $1`, [rows[0]!.id]),
+    ).rejects.toThrow(/approval_requests_signal_last_error_check/);
+  });
+
   it('enforces positive draft revisions on a fresh database', async () => {
     const { rows } = await pool.query<{ id: string }>(`insert into workflows (name, created_by) values ('rev', gen_random_uuid()) returning id`);
     const draft = await pool.query<{ revision: number }>(

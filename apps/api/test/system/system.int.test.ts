@@ -58,7 +58,15 @@ describe('System health and info (Feature 13)', () => {
     const body = res.body as SystemHealthDto;
     expect(body.status).toBe('healthy');
     const c = byName(body);
-    expect(Object.keys(c).sort()).toEqual(['activity-registry', 'control-plane-worker', 'database', 'temporal', 'worker-runtime']);
+    expect(Object.keys(c).sort()).toEqual([
+      'activity-registry',
+      'approval-signal-delivery',
+      'control-plane-worker',
+      'database',
+      'temporal',
+      'worker-runtime',
+    ]);
+    expect(c['approval-signal-delivery']).toMatchObject({ status: 'up', detail: 'All committed approval decisions delivered' });
     expect(c.database).toMatchObject({ status: 'up' });
     expect(c.database!.latencyMs).toBeGreaterThanOrEqual(0);
     expect(c['worker-runtime']).toMatchObject({ status: 'up' });
