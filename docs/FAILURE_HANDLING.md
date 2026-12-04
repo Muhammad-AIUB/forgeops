@@ -310,6 +310,14 @@ Only Temporal's own answer counts; an RPC error is never treated as loss.
 - Reconciliation never touches approval rows. APPROVED stays APPROVED,
   REJECTED stays REJECTED and EXPIRED stays EXPIRED.
 - Reconciliation does not mark the signal delivered.
+- A request still PENDING when its execution ends becomes CANCELLED
+  (L4.5): reason "The execution ended (<status>) before a decision was
+  made.", audit `approval.cancelled` with `reasonCode: EXECUTION_TERMINAL`.
+  - Approvals performs this write; Execution only announces the terminal
+    state after its commit.
+  - If that cleanup fails, it rolls back completely and the execution stays
+    FAILED.
+  - The worker tick's sweep retries it.
 - The approval audit (`approval.*`) and the execution audit (`execution.*`)
   stay separate records.
 
@@ -368,6 +376,8 @@ Only Temporal's own answer counts; an RPC error is never treated as loss.
 - ADR-023 is Proposed and awaits the owner's approval.
 - Detection needs a running Control Plane Worker, or an Owner request with
   `execution:reconcile`.
+- The pending-approval sweep also needs the Control Plane Worker; the
+  post-commit cleanup covers the normal case.
 - Each active execution costs one extra `describe` RPC every 5 minutes.
 - The misconfiguration breaker needs at least 3 executions in one scan.
   With one or two active executions, a wrong namespace is only stopped by

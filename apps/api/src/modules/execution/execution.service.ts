@@ -35,7 +35,7 @@ import {
   type ExecutionRow,
   type ExecutionStepRow,
 } from './execution.schema';
-import { ExecutionStateStore, executionNotFound, isUniqueViolation, type CancellationListener } from './execution-state.store';
+import { ExecutionStateStore, executionNotFound, isUniqueViolation, type CancellationListener, type TerminalListener } from './execution-state.store';
 import { durationMs, IDEMPOTENCY_KEY_PATTERN } from './execution.util';
 import { TemporalGateway, type ApprovalDecisionSignal } from './temporal/temporal-gateway';
 
@@ -492,6 +492,24 @@ export class ExecutionService {
   /** Called after an execution is cancelled (request or final). Used by Approvals to cancel pending requests. */
   onCancellation(listener: CancellationListener): void {
     this.store.onCancellation(listener);
+  }
+
+  /**
+   * Called after an execution reached a terminal state (L4.5). Used by Approvals to invalidate a request that
+   * can no longer be decided. Best effort: Approvals' periodic sweep (`getStatuses`) retries any miss.
+   */
+  onTerminal(listener: TerminalListener): void {
+    this.store.onTerminal(listener);
+  }
+
+  /** Current status of each given execution; unknown ids are absent from the map. */
+  async getStatuses(executionIds: readonly string[]): Promise<Map<string, ExecutionStatus>> {
+    if (executionIds.length === 0) return new Map();
+    const rows = await this.db
+      .select({ id: executions.id, status: executions.status })
+      .from(executions)
+      .where(inArray(executions.id, [...executionIds]));
+    return new Map(rows.map((r) => [r.id, r.status]));
   }
 
   // ---------------------------------------------------------------- helpers

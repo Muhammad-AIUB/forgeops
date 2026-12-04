@@ -245,17 +245,19 @@ export class ExecutionControlService {
 
   /** → COMPLETED. Steps are left as they are. */
   async completeExecution(executionId: string): Promise<void> {
-    await this.db.transaction(async (tx) => {
+    const ended = await this.db.transaction(async (tx) => {
       const row = await this.store.lock(tx, executionId);
       const applied = await this.store.transition(tx, row, 'COMPLETED', {
         completedAt: new Date(),
         currentStepId: null,
         pendingApprovalId: null,
       });
-      if (!applied) return;
+      if (!applied) return false;
       await this.auditTransition(tx, row, 'execution.completed', 'info');
       await this.store.notifyTerminal(tx, row);
+      return true;
     });
+    if (ended) await this.store.runTerminalListeners(executionId);
   }
 
   /**
@@ -265,7 +267,7 @@ export class ExecutionControlService {
   async failExecution(executionId: string, failure: { category: FailureCategory; reason: string; stepId?: string }): Promise<void> {
     if (!FAILURE_CATEGORIES.includes(failure.category)) throw AppError.badRequest('INVALID_FAILURE', 'Unknown failure category.');
     const reason = boundReason(failure.reason);
-    await this.db.transaction(async (tx) => {
+    const ended = await this.db.transaction(async (tx) => {
       const row = await this.store.lock(tx, executionId);
       const applied = await this.store.transition(tx, row, 'FAILED', {
         failureCategory: failure.category,
@@ -274,7 +276,7 @@ export class ExecutionControlService {
         currentStepId: null,
         pendingApprovalId: null,
       });
-      if (!applied) return;
+      if (!applied) return false;
       await this.store.settleSteps(tx, executionId, {
         failStepId: failure.stepId,
         failure: { category: failure.category, reason },
@@ -286,7 +288,9 @@ export class ExecutionControlService {
         stepId: failure.stepId ?? null,
       });
       await this.store.notifyTerminal(tx, row);
+      return true;
     });
+    if (ended) await this.store.runTerminalListeners(executionId);
   }
 
   /**
@@ -343,6 +347,8 @@ export class ExecutionControlService {
       await this.store.notifyTerminal(tx, row);
       return { outcome: 'reconciled_failed' as const, status: 'FAILED' as const };
     });
+    // After the commit: Approvals invalidates any still-PENDING request (L4.5); its sweep retries if this fails.
+    if (result.outcome === 'reconciled_failed') await this.store.runTerminalListeners(executionId);
     return result;
   }
 
@@ -360,13 +366,16 @@ export class ExecutionControlService {
       await this.auditTransition(tx, row, 'execution.cancelled', 'info', { cancelRequestedBy: row.cancelRequestedBy });
       return true;
     });
-    if (applied) await this.store.runCancellationListeners(executionId);
+    if (applied) {
+      await this.store.runCancellationListeners(executionId);
+      await this.store.runTerminalListeners(executionId);
+    }
   }
 
   /** → TIMED_OUT (activity timeout, or approval timeout when the step was waiting for approval, ADR-007 F3). */
   async markTimedOut(executionId: string, failure: { reason: string; stepId?: string }): Promise<void> {
     const reason = boundReason(failure.reason);
-    await this.db.transaction(async (tx) => {
+    const ended = await this.db.transaction(async (tx) => {
       const row = await this.store.lock(tx, executionId);
       let category: FailureCategory = row.status === 'WAITING_FOR_APPROVAL' ? 'APPROVAL_TIMED_OUT' : 'TIMEOUT';
       if (failure.stepId) {
@@ -383,7 +392,7 @@ export class ExecutionControlService {
         currentStepId: null,
         pendingApprovalId: null,
       });
-      if (!applied) return;
+      if (!applied) return false;
       await this.store.settleSteps(tx, executionId, {
         failStepId: failure.stepId,
         failure: { category, reason },
@@ -391,7 +400,9 @@ export class ExecutionControlService {
       });
       await this.auditTransition(tx, row, 'execution.timed_out', 'warning', { category, reason, stepId: failure.stepId ?? null });
       await this.store.notifyTerminal(tx, row);
+      return true;
     });
+    if (ended) await this.store.runTerminalListeners(executionId);
   }
 
   /**

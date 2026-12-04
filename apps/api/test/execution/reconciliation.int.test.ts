@@ -197,8 +197,9 @@ describe('Orchestration reconciliation (ADR-023)', () => {
       const confirmed = await reconcile(executionId, { notFoundConfirmMs: 0 });
       expect(confirmed).toMatchObject({ outcome: 'reconciled_failed', workflowState: 'not_found', executionStatus: 'FAILED' });
       expect((await executionRow(ctx.pool, executionId)).failure_reason).toBe('The orchestration workflow no longer exists; the execution could not finish.');
-      // No decision is invented: the request stays PENDING, never APPROVED or REJECTED.
-      expect(await approvalRow(approvalId)).toMatchObject({ status: 'PENDING', decided_by: null, signal_delivered_at: null });
+      // No decision is invented: the still-PENDING request is CANCELLED as no longer actionable (L4.5), never
+      // APPROVED or REJECTED.
+      expect(await approvalRow(approvalId)).toMatchObject({ status: 'CANCELLED', decided_by: null, signal_delivered_at: null });
     });
 
     it.each(['failed', 'timed_out'] as const)('a workflow that %s outside the interpreter fails the execution', async (state) => {
@@ -414,6 +415,186 @@ describe('Orchestration reconciliation (ADR-023)', () => {
       // The execution detail explains the failure.
       const detail = await approver.agent.get(`/api/v1/executions/${executionId}`).expect(200);
       expect(detail.body).toMatchObject({ status: 'FAILED', failureCategory: 'ORCHESTRATION_WORKFLOW_UNAVAILABLE' });
+    });
+  });
+  describe('approval lifecycle cleanup (L4.5)', () => {
+    const cleanup = (exec: string) => approvals.cancelPendingForTerminalExecution(exec);
+    const approvalAudit = async (id: string) => (await auditActions(ctx.pool, id)).filter((a) => a.action === 'approval.cancelled');
+
+    /** A BEFORE trigger that raises for matching rows (injected failure); returns its removal. */
+    async function failWhen(table: string, event: string, condition: string): Promise<() => Promise<void>> {
+      await ctx.pool.query(`
+        create or replace function l45_test_fail() returns trigger language plpgsql as $$
+        begin
+          if ${condition} then raise exception 'injected failure (L4.5 test)'; end if;
+          return new;
+        end $$`);
+      await ctx.pool.query(`create trigger l45_test_fail before ${event} on ${table} for each row execute function l45_test_fail()`);
+      return async () => {
+        await ctx.pool.query(`drop trigger l45_test_fail on ${table}`);
+        await ctx.pool.query('drop function l45_test_fail()');
+      };
+    }
+
+    it('a FAILED execution cancels its PENDING approval: not actionable, history kept, audited with EXECUTION_TERMINAL', async () => {
+      const other = await waitingExecution(); // another execution's request must not change
+      gateway.workflowStates.set(executionId, 'terminated');
+      expect((await reconcile(executionId)).outcome).toBe('reconciled_failed');
+
+      expect(await approvalRow(approvalId)).toMatchObject({ status: 'CANCELLED', decided_by: null, reason: 'The execution ended (FAILED) before a decision was made.' });
+      expect((await approvalRow(other.approvalId)).status).toBe('PENDING');
+      const [event, ...more] = await approvalAudit(approvalId);
+      expect(more).toEqual([]);
+      expect(event).toMatchObject({
+        outcome: 'success',
+        severity: 'info',
+        metadata: { executionId, stepId: 'deploy', previousStatus: 'PENDING', newStatus: 'CANCELLED', reasonCode: 'EXECUTION_TERMINAL', executionStatus: 'FAILED' },
+      });
+      // Not a rejection, and the execution audit is separate.
+      expect((await auditActions(ctx.pool, approvalId)).map((a) => a.action)).toEqual(['approval.requested', 'approval.cancelled']);
+
+      // API: shown as CANCELLED with the reason, never as pending or decidable; still readable and listable.
+      const dto = (await approver.agent.get(`/api/v1/approvals/${approvalId}`).expect(200)).body;
+      expect(dto).toMatchObject({ status: 'CANCELLED', canDecide: false, cannotDecideReason: 'This approval is cancelled.', reason: 'The execution ended (FAILED) before a decision was made.' });
+      const pendingIds = (await approver.agent.get('/api/v1/approvals?status=PENDING').expect(200)).body.items.map((i: { id: string }) => i.id);
+      expect(pendingIds).toEqual([other.approvalId]);
+      const cancelledIds = (await approver.agent.get('/api/v1/approvals?status=CANCELLED').expect(200)).body.items.map((i: { id: string }) => i.id);
+      expect(cancelledIds).toEqual([approvalId]);
+
+      // It can no longer be approved or rejected; nothing changes.
+      for (const [path, body] of [['approve', {}], ['reject', { reason: 'too late' }]] as const) {
+        const res = await post(approver, `/approvals/${approvalId}/${path}`).send(body);
+        expect(res.status).toBe(409);
+        expect(res.body).toMatchObject({ code: 'APPROVAL_ALREADY_DECIDED', details: { status: 'CANCELLED' } });
+      }
+      expect((await approvalRow(approvalId)).status).toBe('CANCELLED');
+      expect(gateway.signals).toHaveLength(0);
+    });
+
+    it('cleanup is idempotent and concurrent duplicates write one transition and one audit event', async () => {
+      await control.failExecution(executionId, { category: 'PERMANENT', reason: 'step failed', stepId: 'deploy' }); // listener cancels
+      expect(await cleanup(executionId)).toBe(0);
+      expect(await approvals.cancelPendingForTerminalExecutions()).toBe(0);
+
+      const second = await waitingExecution();
+      const restore = await failWhen('approval_requests', 'update', `new.status = 'CANCELLED'`);
+      try {
+        await control.failExecution(second.executionId, { category: 'PERMANENT', reason: 'step failed', stepId: 'deploy' });
+      } finally {
+        await restore();
+      }
+      expect((await approvalRow(second.approvalId)).status).toBe('PENDING'); // listener failed, execution still FAILED
+      const results = await Promise.all([cleanup(second.executionId), cleanup(second.executionId), cleanup(second.executionId)]);
+      expect(results.reduce((a, b) => a + b, 0)).toBe(1);
+      expect(await approvalAudit(second.approvalId)).toHaveLength(1);
+      expect(await approvalAudit(approvalId)).toHaveLength(1);
+    });
+
+    it('never changes APPROVED, REJECTED or EXPIRED requests, and ignores executions that have not ended', async () => {
+      expect(await cleanup(executionId)).toBe(0); // still WAITING_FOR_APPROVAL
+      expect((await approvalRow(approvalId)).status).toBe('PENDING');
+
+      const rejected = await waitingExecution();
+      const expired = await waitingExecution();
+      await commitUndelivered('approve');
+      await commitUndelivered('reject', rejected.approvalId);
+      expect(await approvals.expireApproval(expired.approvalId)).toEqual({ status: 'EXPIRED' });
+      for (const e of [executionId, rejected.executionId, expired.executionId]) {
+        gateway.workflowStates.set(e, 'terminated');
+        expect((await reconcile(e)).outcome).toBe('reconciled_failed');
+        expect(await cleanup(e)).toBe(0);
+      }
+      expect(await approvalRow(approvalId)).toMatchObject({ status: 'APPROVED', decided_by: ids.approver });
+      expect(await approvalRow(rejected.approvalId)).toMatchObject({ status: 'REJECTED', reason: 'Not this release' });
+      expect(await approvalRow(expired.approvalId)).toMatchObject({ status: 'EXPIRED', reason: 'The approval timed out.' });
+      for (const id of [approvalId, rejected.approvalId, expired.approvalId]) expect(await approvalAudit(id)).toEqual([]);
+    });
+
+    it('a cancelled execution follows the existing cancellation path (EXECUTION_CANCELLED), without a second event', async () => {
+      await post(initiator, `/executions/${executionId}/cancel`).send({}).expect(202);
+      expect(await approvalRow(approvalId)).toMatchObject({ status: 'CANCELLED', reason: 'The execution was cancelled.' });
+      await control.markCancelled(executionId); // the interpreter's cleanup: CANCELLING → CANCELLED (terminal)
+      expect((await executionRow(ctx.pool, executionId)).status).toBe('CANCELLED');
+      const events = await approvalAudit(approvalId);
+      expect(events).toHaveLength(1);
+      expect(events[0]!.metadata).toMatchObject({ reasonCode: 'EXECUTION_CANCELLED', previousStatus: 'PENDING', newStatus: 'CANCELLED' });
+    });
+
+    it('a failed cleanup is rolled back completely, leaves the execution FAILED, and the sweep retries it', async () => {
+      gateway.workflowStates.set(executionId, 'terminated');
+      // The audit insert fails inside the cleanup transaction: the status change must roll back with it.
+      const restore = await failWhen('audit_events', 'insert', `new.action = 'approval.cancelled'`);
+      try {
+        expect((await reconcile(executionId)).outcome).toBe('reconciled_failed');
+      } finally {
+        await restore();
+      }
+      expect((await executionRow(ctx.pool, executionId)).status).toBe('FAILED');
+      expect(await approvalRow(approvalId)).toMatchObject({ status: 'PENDING', decided_by: null });
+      expect(await approvalAudit(approvalId)).toEqual([]);
+
+      // Durable retry: derived from committed state, so the next sweep (worker tick) completes it.
+      expect(await approvals.cancelPendingForTerminalExecutions()).toBe(1);
+      expect((await approvalRow(approvalId)).status).toBe('CANCELLED');
+      expect(await approvalAudit(approvalId)).toHaveLength(1);
+      expect(await approvals.cancelPendingForTerminalExecutions()).toBe(0);
+    });
+
+    it('a decision racing reconciliation: either APPROVED (then FAILED) or refused and CANCELLED, never mixed', async () => {
+      gateway.workflowStates.set(executionId, 'terminated');
+      const settled = await contendOnExecution(executionId, 2, () => [
+        post(approver, `/approvals/${approvalId}/approve`).send({}).then((r) => r.status),
+        reconcile(executionId),
+      ]);
+      await approvals.settleSignalDeliveries();
+      const decideStatus = (settled[0] as PromiseFulfilledResult<number>).value;
+      expect((settled[1] as PromiseFulfilledResult<ExecutionReconciliationDto>).value.outcome).toBe('reconciled_failed');
+      expect((await executionRow(ctx.pool, executionId)).status).toBe('FAILED');
+      const approval = await approvalRow(approvalId);
+      if (decideStatus === 200) {
+        expect(approval).toMatchObject({ status: 'APPROVED', decided_by: ids.approver });
+        expect(await approvalAudit(approvalId)).toEqual([]);
+      } else {
+        expect(decideStatus).toBe(409); // execution no longer waiting: the decision rolled back
+        expect(approval).toMatchObject({ status: 'CANCELLED', decided_by: null });
+        expect((await auditActions(ctx.pool, approvalId)).map((a) => a.action)).toEqual(['approval.requested', 'approval.cancelled']);
+      }
+    });
+
+    it('expiry racing invalidation on the approval row lock: exactly one wins', async () => {
+      const restore = await failWhen('approval_requests', 'update', `new.status = 'CANCELLED'`);
+      try {
+        await control.failExecution(executionId, { category: 'PERMANENT', reason: 'step failed', stepId: 'deploy' });
+      } finally {
+        await restore();
+      }
+      expect((await approvalRow(approvalId)).status).toBe('PENDING');
+
+      const blocker = new Client({ connectionString: inject('databaseUrl') });
+      await blocker.connect();
+      let results: [{ status: string }, number];
+      try {
+        await blocker.query('begin');
+        await blocker.query(`select id from approval_requests where id = $1 for update`, [approvalId]);
+        const running = Promise.all([approvals.expireApproval(approvalId), cleanup(executionId)]);
+        const deadline = Date.now() + 15_000;
+        for (;;) {
+          const { rows } = await blocker.query(`select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`);
+          if (rows[0].n >= 2) break;
+          if (Date.now() > deadline) throw new Error('expected 2 lock waiters');
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        await blocker.query('commit');
+        results = await running;
+      } finally {
+        await blocker.end();
+      }
+      const final = (await approvalRow(approvalId)).status;
+      expect(['EXPIRED', 'CANCELLED']).toContain(final);
+      expect(results[0].status).toBe(final); // expireApproval reports the winner either way
+      expect(results[1]).toBe(final === 'CANCELLED' ? 1 : 0);
+      const actions = (await auditActions(ctx.pool, approvalId)).map((a) => a.action);
+      expect(actions.filter((a) => a === 'approval.expired' || a === 'approval.cancelled')).toHaveLength(1);
     });
   });
 

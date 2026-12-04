@@ -1,6 +1,6 @@
 # ADR-023: Reconciling Executions Whose Orchestration Workflow Is Gone
 
-- **Status:** Proposed. It needs the owner's approval before it becomes Accepted. Implemented by L4.4.
+- **Status:** Proposed. It needs the owner's approval before it becomes Accepted. Implemented by L4.4 (reconciliation) and L4.5 (approval cleanup, `execution:reconcile`).
 - **Date recorded:** 2026-12-01
 - **Scope:** MVP
 - **Relates to:** [ADR-007](007-approval-flow-and-outcomes.md), [ADR-019](019-phased-observability.md), [ADR-021](021-worker-runtime-outside-temporal.md)
@@ -54,10 +54,22 @@ A Temporal RPC failure on its own does not prove that the workflow is gone. Outa
 4. **Trigger.**
    - The Control Plane Worker's existing 15 s maintenance tick runs the scan after approval redelivery. No new loop is added.
    - The scan reads active executions that have a workflow id and have not changed for 2 minutes. It inspects at most 20 per run, and the same execution at most every 5 minutes.
-   - Owners can also trigger it for one execution: `POST /api/v1/executions/:id/reconcile`. This needs the dedicated permission **`execution:reconcile`**, which only Owners hold. Reconciling and cancelling are different operations, so `execution:cancel` alone does not grant it, and `execution:cancel` keeps its meaning.
+   - Owners can also trigger it for one execution: `POST /api/v1/executions/:id/reconcile`. This needs the dedicated permission **`execution:reconcile`** (L4.5), which only Owners hold. Reconciling and cancelling are different operations, so `execution:cancel` alone does not grant it, and `execution:cancel` keeps its meaning.
 5. **No replacement.** No workflow is ever started again for an old execution (the existing `REJECT_DUPLICATE` reuse policy stays).
-6. **Approval decisions are immutable.**
+6. **Approval decisions are immutable; undecided requests are closed (L4.5).**
    - Reconciliation never writes approval rows. An APPROVED or REJECTED decision, and an EXPIRED request, stay exactly as they are.
+   - A request that is still **PENDING** when its execution reaches any terminal state can no longer be decided. Approvals marks it **CANCELLED**, the existing status for "no longer actionable before a decision":
+     - the reason text is "The execution ended (<status>) before a decision was made.";
+     - the audit event is `approval.cancelled` with `reasonCode: EXECUTION_TERMINAL`, `previousStatus`, `newStatus` and `executionStatus`;
+     - this is never a rejection, and no decider is recorded.
+   - The existing cancel path (an execution cancel request) keeps its own reason, now tagged `reasonCode: EXECUTION_CANCELLED`.
+   - **Ownership.** Execution only announces "execution X is terminal": `ExecutionService.onTerminal`, after the commit of every terminal transition made through `ExecutionControlService` (interpreter activities and reconciliation). An execution that never reached Temporal (QUEUED → FAILED / CANCELLED in `ExecutionService`) cannot have an approval request. Approvals performs the write (`cancelPendingForTerminalExecution`).
+   - **Why not one transaction.** One cross-module transaction is not used. Execution must not call Approvals (ADR-007), and the locks would have to be taken execution → approval, the reverse of the decision transaction's approval → execution order.
+   - **Retry.** The post-commit call is a fast path. Approvals' sweep on the Control Plane Worker tick (`cancelPendingForTerminalExecutions`) finds every PENDING request whose execution is terminal, through `ExecutionService.getStatuses`, and retries. This is durable without an outbox, because the work is derived from committed state. A failed cleanup rolls back completely (status and audit together) and never affects the execution.
+   - **Concurrency.** The cleanup is one conditional `UPDATE … WHERE execution_id = ? AND status = 'PENDING'`. It waits on the row lock of an in-flight decision or expiry, then re-checks, so exactly one of them takes effect.
+     - A decision that arrives after the execution ended fails its execution check (409) and rolls back.
+     - A decision on an already cancelled request gets 409 `APPROVAL_ALREADY_DECIDED` with `details.status: CANCELLED`.
+     - Repeats are no-ops and write no second event.
    - The approval signal is not marked delivered by reconciliation. The next delivery attempt finds a terminal execution and records it as "not needed", through the existing L4 path.
 7. **Audit**, all with safe metadata only: `workflowState`, `previousStatus`, `approvalId`, `stepId`, `cancelRequested`, `failureCode`, `source`. Events:
    - `execution.orchestration_workflow_lost`: the evidence;
@@ -82,6 +94,7 @@ A Temporal RPC failure on its own does not prove that the workflow is gone. Outa
 - An execution whose workflow completed but whose row is not terminal stays visible as "needs investigation". It is never auto-failed.
 - A permanently wrong namespace is reported, and the breaker stops bulk failure when at least 3 executions in one scan are missing. With only one or two active executions the breaker cannot trigger: they are failed after the 60 s confirmation unless the configuration is fixed first. This is a known limitation.
 - Each active execution costs one extra Temporal `describe` RPC every 5 minutes.
+- PENDING approval requests of any execution that ends are closed as CANCELLED (L4.5): at once after the commit, at the latest on the next worker tick. While the Control Plane Worker is down, a missed cleanup waits.
 
 ## Related Decisions
 
