@@ -1,6 +1,15 @@
 import { Injectable } from '@nestjs/common';
 import { and, eq, lt, sql } from 'drizzle-orm';
-import { FAILURE_CATEGORIES, LOG_LEVELS, type FailureCategory, type LogLevel } from '@forgeops/contracts';
+import {
+  FAILURE_CATEGORIES,
+  isTerminalExecutionStatus,
+  LOG_LEVELS,
+  type ExecutionStatus,
+  type FailureCategory,
+  type LogLevel,
+  type OrchestrationWorkflowState,
+} from '@forgeops/contracts';
+import type { ActorRef } from '../../common/auth/auth-user';
 import type { DbOrTx, Tx } from '../../common/database/database.module';
 import { AppError } from '../../common/errors/app-error';
 import { AuditService } from '../audit/audit.service';
@@ -24,6 +33,15 @@ export interface StepResultOutcome {
   /** Set when a result for the same executionId + stepId + attempt already existed (ADR-021 §4.6). */
   duplicate: 'identical' | 'conflicting' | null;
 }
+
+/** Safe, user-facing failure reasons for reconciled executions (no Temporal identifiers or error text). */
+const ORPHAN_REASON: Partial<Record<OrchestrationWorkflowState, string>> = {
+  terminated: 'The orchestration workflow was terminated outside ForgeOps; the execution could not finish.',
+  failed: 'The orchestration workflow failed before the execution recorded its outcome.',
+  timed_out: 'The orchestration workflow timed out before the execution recorded its outcome.',
+  cancelled: 'The orchestration workflow was cancelled outside ForgeOps; the execution could not finish.',
+  not_found: 'The orchestration workflow no longer exists; the execution could not finish.',
+};
 
 function stepNotFound(stepId: string): AppError {
   return AppError.notFound(`Execution step "${stepId}"`, 'STEP_NOT_FOUND');
@@ -269,6 +287,63 @@ export class ExecutionControlService {
       });
       await this.store.notifyTerminal(tx, row);
     });
+  }
+
+  /**
+   * Orchestration reconciliation (ADR-023): → FAILED with ORCHESTRATION_WORKFLOW_UNAVAILABLE because the
+   * execution's Temporal workflow is definitely gone (terminated, failed outside the interpreter, timed out,
+   * cancelled without a ForgeOps cancel, or not found). Called only by ExecutionReconciliationService after
+   * it has that evidence. Under the execution row lock the status is re-read: an execution that became
+   * terminal meanwhile (interpreter, cancel, timeout or another reconciler) is left unchanged and reported
+   * `already_terminal`, so repeated and concurrent reconciliation applies the transition at most once.
+   * Approval records are never touched: a committed decision stays as it is.
+   */
+  async failOrphanedExecution(
+    executionId: string,
+    evidence: { workflowState: OrchestrationWorkflowState; source: 'scan' | 'operator'; actor?: ActorRef | null; requestId?: string | null },
+  ): Promise<{ outcome: 'reconciled_failed' | 'already_terminal'; status: ExecutionStatus }> {
+    const category: FailureCategory = 'ORCHESTRATION_WORKFLOW_UNAVAILABLE';
+    const reason = ORPHAN_REASON[evidence.workflowState] ?? ORPHAN_REASON.not_found!;
+    const result = await this.db.transaction(async (tx) => {
+      const row = await this.store.lock(tx, executionId);
+      const metadata = {
+        workflowState: evidence.workflowState,
+        previousStatus: row.status,
+        approvalId: row.pendingApprovalId,
+        stepId: row.currentStepId,
+        cancelRequested: row.cancelRequestedAt !== null,
+        source: evidence.source,
+      };
+      const auditBase = { actor: evidence.actor ?? null, targetType: 'execution', targetId: row.id, requestId: evidence.requestId ?? null };
+      if (isTerminalExecutionStatus(row.status)) {
+        await this.audit.record(
+          { ...auditBase, action: 'execution.reconciliation_skipped', outcome: 'success', severity: 'info', metadata: { ...metadata, reason: 'already_terminal' } },
+          tx,
+        );
+        return { outcome: 'already_terminal' as const, status: row.status };
+      }
+      await this.audit.record(
+        { ...auditBase, action: 'execution.orchestration_workflow_lost', outcome: 'failure', severity: 'warning', metadata: { ...metadata, failureCode: category } },
+        tx,
+      );
+      const stepId = row.currentStepId ?? undefined;
+      await this.store.transition(tx, row, 'FAILED', {
+        failureCategory: category,
+        failureReason: reason,
+        completedAt: new Date(),
+        currentStepId: null,
+        pendingApprovalId: null,
+      });
+      await this.store.settleSteps(tx, executionId, { failStepId: stepId, failure: { category, reason }, activeTo: 'CANCELLED' });
+      await this.auditTransition(tx, row, 'execution.failed', 'warning', { category, reason, stepId: stepId ?? null });
+      await this.audit.record(
+        { ...auditBase, action: 'execution.reconciled', outcome: 'success', severity: 'warning', metadata: { ...metadata, result: 'FAILED', failureCode: category } },
+        tx,
+      );
+      await this.store.notifyTerminal(tx, row);
+      return { outcome: 'reconciled_failed' as const, status: 'FAILED' as const };
+    });
+    return result;
   }
 
   /** CANCELLING (or QUEUED) → CANCELLED after the interpreter's cleanup. Active steps CANCELLED, pending SKIPPED. */

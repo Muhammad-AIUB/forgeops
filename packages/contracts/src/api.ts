@@ -507,6 +507,48 @@ export interface SignalRetryResultDto {
   delivered: boolean;
 }
 
+// ---------- Orchestration reconciliation (L4.4, ADR-023) ----------
+/** Lifecycle of an execution's Temporal workflow, as far as ForgeOps reports it. No Temporal identifiers. */
+export const ORCHESTRATION_WORKFLOW_STATES = [
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+  'terminated',
+  'timed_out',
+  'continued_as_new',
+  'not_found',
+  'unknown',
+] as const;
+export type OrchestrationWorkflowState = (typeof ORCHESTRATION_WORKFLOW_STATES)[number];
+
+export const RECONCILIATION_OUTCOMES = ['reconciled_failed', 'reconciled_cancelled', 'already_terminal', 'workflow_running', 'deferred'] as const;
+export type ReconciliationOutcome = (typeof RECONCILIATION_OUTCOMES)[number];
+
+/** Why reconciliation left the execution unchanged although it is not known to be healthy. */
+export const RECONCILIATION_DEFER_REASONS = [
+  'TEMPORAL_UNAVAILABLE',
+  'NOT_STARTED',
+  'NOT_FOUND_UNCONFIRMED',
+  'SUSPECTED_MISCONFIGURATION',
+  'WORKFLOW_COMPLETED',
+  'UNKNOWN_STATUS',
+] as const;
+export type ReconciliationDeferReason = (typeof RECONCILIATION_DEFER_REASONS)[number];
+
+export interface ExecutionReconciliationDto {
+  executionId: string;
+  outcome: ReconciliationOutcome;
+  /** null when the workflow could not be inspected (Temporal unavailable) or was never started. */
+  workflowState: OrchestrationWorkflowState | null;
+  deferReason: ReconciliationDeferReason | null;
+  /** Execution status after this request. */
+  executionStatus: ExecutionStatus;
+  /** True when an operator still has to investigate (deferred for a reason retrying will not fix). */
+  manualInterventionRequired: boolean;
+  detail: string;
+}
+
 // ---------- Audit ----------
 export interface AuditEventDto {
   id: string;

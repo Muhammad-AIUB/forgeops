@@ -1,4 +1,4 @@
-import type { ComponentHealthDto, ExecutionSnapshot } from '@forgeops/contracts';
+import type { ComponentHealthDto, ExecutionSnapshot, OrchestrationWorkflowState } from '@forgeops/contracts';
 
 export interface ApprovalDecisionSignal {
   approvalId: string;
@@ -21,6 +21,11 @@ export abstract class TemporalGateway {
   abstract signalApprovalDecision(executionId: string, signal: ApprovalDecisionSignal): Promise<void>;
   /** Requests cancellation; the interpreter performs cleanup and reports CANCELLED. */
   abstract cancelExecution(executionId: string): Promise<void>;
+  /**
+   * Lifecycle of the execution's interpreter workflow (ADR-023). `not_found` only for Temporal's definite
+   * "workflow not found"; connectivity and other failures throw 503 TEMPORAL_UNAVAILABLE (uncertain).
+   */
+  abstract describeWorkflow(executionId: string): Promise<OrchestrationWorkflowState>;
   /** Real checks: Temporal connectivity and Control Plane Worker pollers on the task queue. */
   abstract checkHealth(): Promise<ComponentHealthDto[]>;
 }

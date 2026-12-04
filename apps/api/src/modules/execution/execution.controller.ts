@@ -5,6 +5,7 @@ import {
   listExecutionsQuerySchema,
   startExecutionRequestSchema,
   type ExecutionDetailDto,
+  type ExecutionReconciliationDto,
   type ExecutionSummaryDto,
   type Page,
   type StartExecutionRequest,
@@ -13,6 +14,7 @@ import {
 import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
 import { CurrentUser, ReqContext, RequirePermissions } from '../../common/auth/decorators';
 import { UuidParamPipe, ZodPipe } from '../../common/validation/zod.pipe';
+import { ExecutionReconciliationService } from './execution-reconciliation.service';
 import { ExecutionService, type ExecutionLogPage, type ListExecutionLogsQuery, type ListExecutionsQuery } from './execution.service';
 
 /**
@@ -21,7 +23,10 @@ import { ExecutionService, type ExecutionLogPage, type ListExecutionLogsQuery, t
  */
 @Controller()
 export class ExecutionController {
-  constructor(private readonly executions: ExecutionService) {}
+  constructor(
+    private readonly executions: ExecutionService,
+    private readonly reconciliation: ExecutionReconciliationService,
+  ) {}
 
   @Post('workflows/:id/executions')
   @HttpCode(202)
@@ -66,5 +71,21 @@ export class ExecutionController {
     @ReqContext() ctx: RequestContext,
   ): Promise<ExecutionDetailDto> {
     return this.executions.cancel(id, user, ctx);
+  }
+
+  /**
+   * Orchestration reconciliation on request (ADR-023): inspects the execution's workflow now and applies the
+   * same evidence rules as the Control Plane Worker scan. Requires the dedicated `execution:reconcile`
+   * permission (Owners only, L4.5); `execution:cancel` alone does not grant it. Never starts a workflow and never
+   * changes approval decisions.
+   */
+  @Post('executions/:id/reconcile')
+  @HttpCode(200)
+  @RequirePermissions('execution:reconcile')
+  reconcile(
+    @Param('id', new UuidParamPipe('Execution')) id: string,
+    @ReqContext() ctx: RequestContext,
+  ): Promise<ExecutionReconciliationDto> {
+    return this.reconciliation.reconcileExecution(id, { source: 'operator', actor: ctx.actor, requestId: ctx.requestId });
   }
 }
