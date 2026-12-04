@@ -79,6 +79,12 @@ interface FakeRuntime {
   requests: number;
   /** Number of requests answered with 503 JOB_PREDATES_RUNTIME before answering normally. */
   fence: number;
+  /** Then: number of requests answered with 503 BUSY (refused before execution) before answering normally. */
+  busy: number;
+  /** Requests that reached the activity (signature valid, not fenced, not busy): the job ran. */
+  ran: number;
+  /** Output of a successful run (default: the core.checksum digest). */
+  output?: (input: Record<string, unknown>) => unknown;
   trustedControlPlaneKey: KeyObject;
   server?: Server;
   start(): Promise<void>;
@@ -100,6 +106,8 @@ async function fakeRuntime(): Promise<FakeRuntime> {
     url: `http://127.0.0.1:${port}`,
     requests: 0,
     fence: 0,
+    busy: 0,
+    ran: 0,
     trustedControlPlaneKey: controlPlane.publicKey,
     async start() {
       const server = createServer((req, res) => {
@@ -116,7 +124,13 @@ async function fakeRuntime(): Promise<FakeRuntime> {
             runtime.fence -= 1;
             return reply(503, { error: 'JOB_PREDATES_RUNTIME' });
           }
-          const text = String((job.payload.input as { text: string }).text);
+          if (runtime.busy > 0) {
+            runtime.busy -= 1;
+            return reply(503, { error: 'BUSY' });
+          }
+          runtime.ran += 1;
+          const input = job.payload.input as Record<string, unknown>;
+          const text = String(input.text);
           const payload = {
             protocolVersion: DISPATCH_PROTOCOL_VERSION,
             jobId: job.payload.jobId,
@@ -125,7 +139,7 @@ async function fakeRuntime(): Promise<FakeRuntime> {
             attempt: job.payload.attempt,
             jobHash: hashJob(job.payload),
             outcome: 'succeeded',
-            output: { algorithm: 'sha256', digest: createHash('sha256').update(text).digest('hex') },
+            output: runtime.output ? runtime.output(input) : { algorithm: 'sha256', digest: createHash('sha256').update(text).digest('hex') },
             logs: [],
             completedAt: Date.now(),
           };
@@ -157,10 +171,22 @@ interface Harness {
   calls: string[];
 }
 
-function harness(runtime: FakeRuntime, plan: StepDispatchPlan, beforeTry: (tryNo: number) => Promise<void> = () => Promise.resolve()): Harness {
+function harness(
+  runtime: FakeRuntime,
+  plan: StepDispatchPlan,
+  beforeTry: (tryNo: number) => Promise<void> = () => Promise.resolve(),
+  /**
+   * Simulates the database on these tries: `true` = recordStepResult fails (transaction rolled back, nothing
+   * stored); `'hang'` = it never answers (the activity's persistence deadline must end the try).
+   */
+  recordFailsOn: (tryNo: number) => boolean | 'hang' = () => false,
+): Harness {
   const h: Harness = { activities: undefined as never, tries: [], recorded: [], logLines: [], failures: [], calls: [] };
   const execution = {
     recordStepResult: (r: unknown) => {
+      const db = recordFailsOn(h.tries[h.tries.length - 1]!);
+      if (db === 'hang') return new Promise(() => undefined);
+      if (db) return Promise.reject(new Error('connection terminated unexpectedly'));
       h.recorded.push(r);
       return Promise.resolve({ applied: true, duplicate: null });
     },
@@ -175,11 +201,12 @@ function harness(runtime: FakeRuntime, plan: StepDispatchPlan, beforeTry: (tryNo
   const real = new ControlPlaneActivities(
     execution as unknown as ExecutionControlService,
     {} as ApprovalsService,
-    { record: () => Promise.resolve() } as unknown as AuditService,
+    { recordBounded: () => Promise.resolve() } as unknown as AuditService,
     keys as unknown as DispatchKeyStore,
     new WorkerRuntimeClient({ WORKER_RUNTIME_URL: runtime.url } as never),
     {} as ExecutionService,
   );
+  real.persistenceDeadlineMs = 500; // production: 9 s; short here so hung writes end quickly
   const ok = (name: string) => (): Promise<void> => {
     h.calls.push(name);
     return Promise.resolve();
@@ -210,7 +237,10 @@ function harness(runtime: FakeRuntime, plan: StepDispatchPlan, beforeTry: (tryNo
   return h;
 }
 
-function snapshot(): ExecutionSnapshot {
+type SnapshotStep = ExecutionSnapshot['steps'][number];
+const CHECKSUM_STEP: SnapshotStep = { id: 'hash-it', name: 'hash-it', activityType: 'core.checksum', activityVersion: 1, inputs: { text: 'hello' }, approvalRequired: false };
+
+function snapshot(step: SnapshotStep = CHECKSUM_STEP): ExecutionSnapshot {
   return {
     executionId: randomUUID(),
     workflowId: randomUUID(),
@@ -219,14 +249,18 @@ function snapshot(): ExecutionSnapshot {
     versionNumber: 1,
     registryVersion: 'test',
     approvalTimeoutSeconds: 60,
-    steps: [{ id: 'hash-it', name: 'hash-it', activityType: 'core.checksum', activityVersion: 1, inputs: { text: 'hello' }, approvalRequired: false }],
+    steps: [step],
   };
 }
 
-async function run<T>(h: Harness, fn: (start: () => ReturnType<typeof env.client.workflow.start>) => Promise<T>): Promise<T> {
+async function run<T>(
+  h: Harness,
+  fn: (start: () => ReturnType<typeof env.client.workflow.start>) => Promise<T>,
+  step: SnapshotStep = CHECKSUM_STEP,
+): Promise<T> {
   const taskQueue = `dispatch-restart-${randomUUID()}`;
   const worker = await Worker.create({ connection: env.nativeConnection, taskQueue, workflowBundle: bundle, activities: h.activities });
-  const snap = snapshot();
+  const snap = snapshot(step);
   return worker.runUntil(
     fn(() => env.client.workflow.start(INTERPRETER_WORKFLOW_TYPE, { taskQueue, workflowId: temporalWorkflowIdFor(snap.executionId), args: [snap] })),
   );
@@ -334,5 +368,140 @@ describe('dispatch across a Worker Runtime restart (C-1, real Temporal retry pol
     expect(h.tries).toEqual([1]);
     expect(h.calls.slice(-2)).toEqual(['cancelPendingApprovals', 'markCancelled']);
     expect(h.recorded).toEqual([]);
+  });
+});
+
+describe('errors after the job ran stay within the Registry limit (Medium-1, real Temporal retry policy)', () => {
+  const deploy = findActivity('release.simulated-deploy', 1)!;
+  const DEPLOY_STEP: SnapshotStep = {
+    id: 'deploy',
+    name: 'deploy',
+    activityType: 'release.simulated-deploy',
+    activityVersion: 1,
+    inputs: { environment: 'staging', version: 'v1.0.0' },
+    approvalRequired: false, // the approval gate is not under test here
+  };
+  /** release.simulated-deploy (Registry maximumAttempts 2) with the same fast backoff: Temporal still gets 6 tries. */
+  const deployPlan = (): StepDispatchPlan =>
+    dispatchPlanFor('deploy', { timeoutSeconds: 5, retry: { ...deploy.retry, initialIntervalSeconds: 0.2, backoffCoefficient: 1, maximumIntervalSeconds: 0.2 } }, 1_000);
+  const deployOutput = (input: Record<string, unknown>) => ({ simulated: true, environment: input.environment, version: input.version, deploymentRef: 'sim-1' });
+
+  it('plans: 6 Temporal tries for both, Registry limits 3 and 2', () => {
+    expect(fastPlan().retry.maximumAttempts).toBe(6);
+    expect(deploy.retry.maximumAttempts).toBe(2);
+    expect(deployPlan().retry.maximumAttempts).toBe(6);
+  });
+
+  it('core.checksum: the result cannot be recorded → the job runs at most 3 times, not 6', async () => {
+    const runtime = await newRuntime();
+    await runtime.start();
+    const h = harness(runtime, fastPlan(), undefined, () => true);
+    const result = await run(h, async (start) => (await start()).result());
+    expect(result).toEqual({ status: 'FAILED', stepId: 'hash-it' });
+    expect(h.tries).toEqual([1, 2, 3]); // before the fix: [1, 2, 3, 4, 5, 6]
+    expect(runtime.ran).toBe(3);
+    expect(h.recorded).toEqual([]);
+    expect(h.failures).toEqual([
+      { category: 'INFRASTRUCTURE', reason: 'recordStepResult failed on try 3; the job may have run, so it is not retried beyond try 3' },
+    ]);
+  });
+
+  it('release.simulated-deploy: the result cannot be recorded → the job runs at most 2 times, not 6', async () => {
+    const runtime = await newRuntime();
+    runtime.output = deployOutput;
+    await runtime.start();
+    const h = harness(runtime, deployPlan(), undefined, () => true);
+    const result = await run(h, async (start) => (await start()).result(), DEPLOY_STEP);
+    expect(result).toEqual({ status: 'FAILED', stepId: 'deploy' });
+    expect(h.tries).toEqual([1, 2]); // before the fix: [1, 2, 3, 4, 5, 6]
+    expect(runtime.ran).toBe(2);
+    expect(h.recorded).toEqual([]);
+    expect(h.failures).toEqual([
+      { category: 'INFRASTRUCTURE', reason: 'recordStepResult failed on try 2; the job may have run, so it is not retried beyond try 2' },
+    ]);
+  });
+
+  it('a recording failure that clears is retried within the limit and the result is recorded once', async () => {
+    const runtime = await newRuntime();
+    await runtime.start();
+    const h = harness(runtime, fastPlan(), undefined, (tryNo) => tryNo === 1);
+    const result = await run(h, async (start) => (await start()).result());
+    expect(result).toEqual({ status: 'COMPLETED' });
+    expect(h.tries).toEqual([1, 2]);
+    expect(runtime.ran).toBe(2); // at-least-once delivery: the job ran again on try 2
+    expect(h.recorded).toHaveLength(1); // recorded once
+    expect(h.failures).toEqual([]);
+  });
+
+  it('503 BUSY (refused before execution) is retried beyond the Registry limit and then succeeds', async () => {
+    const runtime = await newRuntime();
+    runtime.busy = 3;
+    await runtime.start();
+    const h = harness(runtime, fastPlan());
+    const result = await run(h, async (start) => (await start()).result());
+    expect(result).toEqual({ status: 'COMPLETED' });
+    expect(h.tries).toEqual([1, 2, 3, 4]); // try 4 is beyond the Registry limit of 3
+    expect(runtime.requests).toBe(4);
+    expect(runtime.ran).toBe(1);
+    expect(h.logLines).toEqual([
+      'Try 1 of up to 6: Worker Runtime not ready (503 BUSY); the job was not run; retrying',
+      'Try 2 of up to 6: Worker Runtime not ready (503 BUSY); the job was not run; retrying',
+      'Try 3 of up to 6: Worker Runtime not ready (503 BUSY); the job was not run; retrying',
+    ]);
+    expect(h.recorded).toHaveLength(1);
+  });
+
+  it('known limitation (Medium-2): "not ready" tries use up Temporal try numbers, so a run on try 3 gets no retry', async () => {
+    const runtime = await newRuntime(); // down for tries 1–2
+    const h = harness(
+      runtime,
+      fastPlan(),
+      async (tryNo) => {
+        if (tryNo === 3) await runtime.start();
+      },
+      () => true,
+    );
+    const result = await run(h, async (start) => (await start()).result());
+    expect(result).toEqual({ status: 'FAILED', stepId: 'hash-it' });
+    expect(h.tries).toEqual([1, 2, 3]);
+    expect(runtime.ran).toBe(1); // only one try ran the job, yet the step is not retried (safe, but fewer retries)
+    expect(h.failures[0]!.reason).toContain('not retried beyond try 3');
+  });
+
+  it('a recording that HANGS is ended by the persistence deadline: core.checksum runs 3 times, not 6', async () => {
+    const runtime = await newRuntime();
+    await runtime.start();
+    const h = harness(runtime, fastPlan(), undefined, () => 'hang');
+    const result = await run(h, async (start) => (await start()).result());
+    expect(result).toEqual({ status: 'FAILED', stepId: 'hash-it' });
+    expect(h.tries).toEqual([1, 2, 3]);
+    expect(runtime.ran).toBe(3);
+    expect(h.failures).toEqual([
+      { category: 'INFRASTRUCTURE', reason: 'recordStepResult timed out on try 3; the job may have run, so it is not retried beyond try 3' },
+    ]);
+  });
+
+  it('a recording that HANGS: release.simulated-deploy runs 2 times, not 6', async () => {
+    const runtime = await newRuntime();
+    runtime.output = deployOutput;
+    await runtime.start();
+    const h = harness(runtime, deployPlan(), undefined, () => 'hang');
+    const result = await run(h, async (start) => (await start()).result(), DEPLOY_STEP);
+    expect(result).toEqual({ status: 'FAILED', stepId: 'deploy' });
+    expect(h.tries).toEqual([1, 2]);
+    expect(runtime.ran).toBe(2);
+    expect(h.failures[0]!.reason).toBe('recordStepResult timed out on try 2; the job may have run, so it is not retried beyond try 2');
+  });
+
+  it('a try above the Registry limit cannot run another job: BUSY ×3, the job runs on try 4, its recording fails → no try 5', async () => {
+    const runtime = await newRuntime();
+    runtime.busy = 3;
+    await runtime.start();
+    const h = harness(runtime, fastPlan(), undefined, (tryNo) => tryNo === 4);
+    const result = await run(h, async (start) => (await start()).result());
+    expect(result).toEqual({ status: 'FAILED', stepId: 'hash-it' });
+    expect(h.tries).toEqual([1, 2, 3, 4]);
+    expect(runtime.ran).toBe(1);
+    expect(h.failures[0]!.reason).toBe('recordStepResult failed on try 4; the job may have run, so it is not retried beyond try 3');
   });
 });

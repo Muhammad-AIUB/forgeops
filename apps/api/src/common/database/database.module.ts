@@ -1,6 +1,6 @@
 import { Global, Inject, Module, OnApplicationShutdown } from '@nestjs/common';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { APP_CONFIG, type AppConfig } from '../config/config';
 import * as schema from './schema';
 
@@ -12,8 +12,9 @@ export type Database = NodePgDatabase<typeof schema>;
 export type Tx = Parameters<Parameters<Database['transaction']>[0]>[0];
 export type DbOrTx = Database | Tx;
 
-export function createDatabase(pool: Pool): Database {
-  return drizzle(pool, { schema });
+/** A pool, or one client taken from it (`boundedTransaction` runs its transaction on its own client). */
+export function createDatabase(pool: Pool | PoolClient): Database {
+  return drizzle(pool, { schema }) as Database;
 }
 
 @Global()
