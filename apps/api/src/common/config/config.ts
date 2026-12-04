@@ -32,13 +32,24 @@ const configSchema = z.object({
   TEMPORAL_API_KEY: z.string().min(1).optional(),
   /** When false the API runs without Temporal (execution start returns 503). Used by API-only tests. */
   TEMPORAL_ENABLED: booleanString.default(true),
-  /** Worker Runtime base URL. http(s) only; production requires https unless the host is loopback (ADR-021 §4.1). */
+  /**
+   * Worker Runtime base URL. http(s) only; production requires https unless the host is loopback (ADR-021 §4.1).
+   * No userinfo (security re-review F-09), no query and no fragment: the client builds `<origin>/jobs` and would
+   * silently drop them, so a token placed there would only give a false sense of authentication. Validation
+   * never throws and never reports the value (C-2).
+   */
   WORKER_RUNTIME_URL: z
     .string()
-    .url()
-    .refine((u) => ['http:', 'https:'].includes(new URL(u).protocol), 'must be http or https')
-    // No userinfo: nothing secret travels in the dispatch URL (security re-review F-09).
-    .refine((u) => new URL(u).username === '' && new URL(u).password === '', 'must not contain credentials')
+    .superRefine((value, ctx) => {
+      const url = parseUrl(value);
+      if (url === undefined) {
+        ctx.addIssue({ code: 'custom', message: 'must be an absolute http or https URL' });
+        return;
+      }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') ctx.addIssue({ code: 'custom', message: 'must be http or https' });
+      if (url.username !== '' || url.password !== '') ctx.addIssue({ code: 'custom', message: 'must not contain credentials' });
+      if (url.search !== '' || url.hash !== '') ctx.addIssue({ code: 'custom', message: 'must not contain a query or fragment' });
+    })
     .default('http://127.0.0.1:4100'),
   /**
    * Dispatch keys (Control Plane Worker only; the API never dispatches). Outside production they default to
@@ -79,9 +90,23 @@ const configSchema = z.object({
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
+/**
+ * Parses a URL without throwing. `new URL()` throws a TypeError whose `input` property holds the whole value
+ * (credentials, query and all); thrown from inside a Zod refinement it escaped `safeParse` and could be printed
+ * by an uncaught-exception handler (C-2). Every URL check in this schema goes through here.
+ */
+function parseUrl(value: string): URL | undefined {
+  try {
+    return new URL(value);
+  } catch {
+    return undefined;
+  }
+}
+
 function isTlsOrLoopback(url: string): boolean {
-  const parsed = new URL(url);
-  return parsed.protocol === 'https:' || LOOPBACK_HOSTS.has(parsed.hostname);
+  const parsed = parseUrl(url);
+  // An unparsable URL already has its own issue on WORKER_RUNTIME_URL; do not add a second one here.
+  return parsed === undefined || parsed.protocol === 'https:' || LOOPBACK_HOSTS.has(parsed.hostname);
 }
 
 export type AppConfig = z.infer<typeof configSchema>;
@@ -94,7 +119,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   if (env.NODE_ENV === 'production' && env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
     throw new Error('Invalid configuration: NODE_TLS_REJECT_UNAUTHORIZED must not disable TLS verification in production');
   }
-  const parsed = configSchema.safeParse(env);
+  let parsed: ReturnType<typeof configSchema.safeParse>;
+  try {
+    parsed = configSchema.safeParse(env);
+  } catch {
+    // Defence in depth (C-2): a refinement that throws must not carry a raw error (and the value inside it) out.
+    throw new Error('Invalid configuration: validation failed');
+  }
   if (!parsed.success) {
     // Report field names only; never echo values (they may be secrets).
     const fields = parsed.error.issues.map((i) => i.path.join('.')).join(', ');

@@ -7,7 +7,11 @@ import { createServer, type Server } from 'node:net';
  * that accept the same Control Plane key could each accept one copy of a captured job. Until a shared or
  * per-instance replay design is approved, only one instance may run.
  *
- * Mechanism: the process binds a fixed loopback TCP port before it does anything else. The kernel grants
+ * Mechanism: the process binds a fixed loopback TCP port. `main.ts` takes the lock after loading and
+ * validating its configuration, removing unneeded environment variables and checking the process
+ * restrictions, and before the restart-fence listen delay and the HTTP server, so a second instance on this
+ * host is refused at once instead of after ~10 s. Nothing before the lock accepts work: no job can be served
+ * without it. The kernel grants
  * the port to one process at a time, releases it when the process exits or crashes (no stale lock file, no
  * PID reuse problem), and the bind is atomic (no start-up race). It needs no file-system write access, so it
  * works under the Node.js permission model (a named pipe or socket file would need a write grant).

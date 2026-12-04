@@ -1,6 +1,7 @@
 import { generateKeyPairSync, randomUUID, sign, type KeyObject } from 'node:crypto';
-import { ApplicationFailure } from '@temporalio/activity';
+import { ApplicationFailure, CancelledFailure } from '@temporalio/activity';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AppError } from '../../common/errors/app-error';
 import { z } from 'zod';
 import {
   DISPATCH_PROTOCOL_VERSION,
@@ -350,5 +351,133 @@ describe('ControlPlaneActivities.dispatchStep', () => {
     const failure = await failureOf(activities.dispatchStep(input(), ctx()));
     expect(failure.nonRetryable).toBe(false);
     expect(failure.message).not.toContain('secret');
+  });
+
+  describe('Worker Runtime restart and retry limits (C-1)', () => {
+    // core.checksum: Registry maximumAttempts 3 (runLimit). A plan made by dispatchPlanFor gives Temporal 6 tries.
+    const T = 6;
+    const notConnected = () => Promise.reject(new WorkerRuntimeTransportError('not_connected'));
+    const fenced = () => Promise.resolve({ status: 503, body: { error: 'JOB_PREDATES_RUNTIME' } });
+    const logLines = () => execution.appendLog.mock.calls.map((c) => c[3] as string);
+
+    it('dispatch while the runtime restarts (no connection) is retryable, records nothing and says the job was not run', async () => {
+      respond = notConnected;
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      expect(failure.message).toBe('Worker Runtime not ready (no connection)');
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+      expect(logLines()).toEqual(['Try 1 of up to 6: Worker Runtime not ready (no connection); the job was not run; retrying']);
+    });
+
+    it('a job refused by the restart fence is retryable and the next try gets a new jobId', async () => {
+      respond = fenced;
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      expect(logLines()[0]).toContain('Worker Runtime not ready (503 JOB_PREDATES_RUNTIME); the job was not run');
+      respond = genuine();
+      await expect(activities.dispatchStep(input({ maximumAttempts: T }), ctx(2))).resolves.toMatchObject({ outcome: 'succeeded' });
+      expect(sentJobs[0]!.payload.jobId).not.toBe(sentJobs[1]!.payload.jobId);
+    });
+
+    it('"not ready" keeps retrying beyond the Registry limit, up to the plan tries', async () => {
+      respond = notConnected;
+      for (const tryNo of [3, 4, 5]) {
+        const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(tryNo)));
+        expect(failure.nonRetryable).toBe(false);
+      }
+      // Every log line names Temporal's real try number.
+      expect(logLines().map((l) => l.split(':')[0])).toEqual(['Try 3 of up to 6', 'Try 4 of up to 6', 'Try 5 of up to 6']);
+    });
+
+    it('a success after "not ready" tries is recorded exactly once', async () => {
+      respond = genuine();
+      const i = input({ maximumAttempts: T });
+      await expect(activities.dispatchStep(i, ctx(5))).resolves.toEqual({ outcome: 'succeeded', duplicate: null });
+      expect(execution.recordStepResult).toHaveBeenCalledTimes(1);
+      expect(execution.recordStepResult.mock.calls[0]![0]).toMatchObject({ executionId: i.executionId, attempt: 1, outcome: 'succeeded' });
+    });
+
+    it('"not ready" on the last try ends the step with a clear non-retryable failure', async () => {
+      respond = fenced;
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(T)));
+      expect(failure).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(failure.message).toBe('Worker Runtime not ready (503 JOB_PREDATES_RUNTIME) on try 6 of 6; no tries left');
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+      expect(execution.appendLog).not.toHaveBeenCalled();
+    });
+
+    it('a plan recorded before C-1 (Temporal tries = Registry limit) keeps its old limit', async () => {
+      respond = notConnected;
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: 3 }), ctx(3)));
+      expect(failure).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(failure.message).toContain('on try 3 of 3');
+    });
+
+    it.each([
+      ['timeout', () => Promise.reject(new WorkerRuntimeTransportError('timeout'))],
+      ['broken connection', () => Promise.reject(new WorkerRuntimeTransportError('unreachable'))],
+      ['HTTP 500', () => Promise.resolve({ status: 500, body: { error: 'INTERNAL_ERROR' } })],
+    ])('%s (the job may have run) is retried only below the Registry limit', async (_name, make) => {
+      respond = make as () => Promise<WorkerRuntimeResponse>;
+      const retried = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(2)));
+      expect(retried).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      expect(logLines()[0]).toMatch(/^Try 2 failed: .*; the job may have run; retrying \(up to try 3\)$/);
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(3)));
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toContain('not retried beyond try 3');
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+    });
+
+    it('the Registry limit is never above the plan tries', async () => {
+      respond = () => Promise.reject(new WorkerRuntimeTransportError('timeout'));
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: 2 }), ctx(2)));
+      expect(final.nonRetryable).toBe(true);
+    });
+
+    it('a retryable failed outcome becomes final at the Registry limit, not at the plan tries', async () => {
+      respond = failedOutcome(true);
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(3)));
+      expect(final).toMatchObject({ type: 'TRANSIENT', nonRetryable: true });
+      expect(execution.recordStepResult).toHaveBeenCalledTimes(1);
+      expect(execution.recordStepResult.mock.calls[0]![0]).toMatchObject({ outcome: 'failed' });
+    });
+
+    it.each([
+      ['invalid signature / key mismatch (job direction)', 401, 'INVALID_SIGNATURE'],
+      ['expired job', 403, 'JOB_EXPIRED'],
+      ['job not yet valid', 403, 'JOB_NOT_YET_VALID'],
+      ['invalid envelope', 400, 'INVALID_ENVELOPE'],
+      ['unsupported protocol', 400, 'UNSUPPORTED_PROTOCOL'],
+      ['registry version mismatch', 409, 'REGISTRY_VERSION_MISMATCH'],
+    ])('%s is permanent on the first try, even with tries left', async (_name, status, code) => {
+      respond = () => Promise.resolve({ status, body: { error: code } });
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'PERMANENT', nonRetryable: true });
+      expect(failure.message).toBe(`Worker Runtime rejected the job (${status} ${code})`);
+      expect(execution.appendLog).not.toHaveBeenCalled();
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+    });
+
+    it('a result signed with an untrusted key (key mismatch, result direction) is INVALID_RESULT, never retried', async () => {
+      respond = genuine((r) => r, forger.privateKey);
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'INVALID_RESULT', nonRetryable: true });
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+    });
+
+    it('a cancelled dispatch is reported as cancellation, not as a retryable failure', async () => {
+      respond = () => Promise.reject(new WorkerRuntimeTransportError('aborted'));
+      await expect(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1))).rejects.toBeInstanceOf(CancelledFailure);
+      expect(execution.appendLog).not.toHaveBeenCalled();
+    });
+
+    it('a cancel that arrives while logging the retry (execution CANCELLING) stops the retries', async () => {
+      respond = notConnected;
+      execution.appendLog.mockRejectedValueOnce(AppError.conflict('INVALID_STATE_TRANSITION', 'cancelling'));
+      const executions = { getStatus: vi.fn().mockResolvedValue('CANCELLING') };
+      Object.assign(activities, { executions });
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'EXECUTION_CANCELLING', nonRetryable: true });
+    });
   });
 });

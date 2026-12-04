@@ -8,7 +8,14 @@ import type { ExecutionControlService } from '../../modules/execution/execution-
 import type { ExecutionService } from '../../modules/execution/execution.service';
 import type { DispatchKeyStore } from '../dispatch/dispatch-keys';
 import type { WorkerRuntimeClient } from '../dispatch/worker-runtime.client';
-import { ControlPlaneActivities, DISPATCH_TIMEOUT_MARGIN_MS } from './control-plane.activities';
+import {
+  ControlPlaneActivities,
+  DISPATCH_TIMEOUT_MARGIN_MS,
+  MAX_DISPATCH_TRIES,
+  RUNTIME_NOT_READY_WINDOW_MS,
+  dispatchPlanFor,
+  triesCovering,
+} from './control-plane.activities';
 
 function build(overrides: { execution?: object; approvals?: object; executions?: object } = {}) {
   const execution = { markWaitingForApproval: vi.fn().mockResolvedValue(undefined), markRunning: vi.fn(), ...overrides.execution };
@@ -36,7 +43,34 @@ describe('ControlPlaneActivities (control activities)', () => {
       stepId: 'deploy',
       startToCloseTimeoutMs: 60_000 + DISPATCH_TIMEOUT_MARGIN_MS,
       heartbeatTimeoutMs: 30_000,
-      retry: { maximumAttempts: 2, initialIntervalMs: 2_000, backoffCoefficient: 2, maximumIntervalMs: 30_000 },
+      // Registry: 2 attempts, 2 s × 2 up to 30 s. Temporal gets 6 tries (waits 2+4+8+16+30 = 60 s) so a Worker
+      // Runtime restart is survived; only "not ready" failures may use tries 3–6 (C-1).
+      retry: { maximumAttempts: 6, initialIntervalMs: 2_000, backoffCoefficient: 2, maximumIntervalMs: 30_000 },
+    });
+  });
+
+  describe('dispatch retry plan (C-1)', () => {
+    const backoff = { initialIntervalMs: 2_000, backoffCoefficient: 2, maximumIntervalMs: 30_000 };
+
+    it('gives Temporal enough tries for the backoff to cover the not-ready window', () => {
+      expect(RUNTIME_NOT_READY_WINDOW_MS).toBe(60_000);
+      expect(triesCovering(backoff, 60_000)).toBe(6); // 2+4+8+16+30 = 60 s of waiting
+      expect(triesCovering(backoff, 14_000)).toBe(4); // 2+4+8 = 14 s
+      expect(triesCovering(backoff, 0)).toBe(1);
+    });
+
+    it('is bounded: never more than MAX_DISPATCH_TRIES, and never fewer than the Registry asks for', () => {
+      expect(triesCovering({ initialIntervalMs: 1_000, backoffCoefficient: 1, maximumIntervalMs: 1_000 }, 60_000)).toBe(MAX_DISPATCH_TRIES);
+      expect(triesCovering({ initialIntervalMs: 0, backoffCoefficient: 2, maximumIntervalMs: 0 }, 60_000)).toBe(MAX_DISPATCH_TRIES);
+      const registryWantsMore = { timeoutSeconds: 30, retry: { maximumAttempts: 12, initialIntervalSeconds: 2, backoffCoefficient: 2, maximumIntervalSeconds: 30 } };
+      expect(dispatchPlanFor('s', registryWantsMore).retry.maximumAttempts).toBe(12);
+      const registryOnce = { timeoutSeconds: 30, retry: { maximumAttempts: 1, initialIntervalSeconds: 2, backoffCoefficient: 2, maximumIntervalSeconds: 30 } };
+      expect(dispatchPlanFor('s', registryOnce, 0).retry.maximumAttempts).toBe(1);
+    });
+
+    it('keeps the Registry backoff unchanged', () => {
+      const plan = dispatchPlanFor('s', { timeoutSeconds: 30, retry: { maximumAttempts: 3, initialIntervalSeconds: 2, backoffCoefficient: 2, maximumIntervalSeconds: 30 } });
+      expect(plan.retry).toEqual({ maximumAttempts: 6, ...backoff });
     });
   });
 

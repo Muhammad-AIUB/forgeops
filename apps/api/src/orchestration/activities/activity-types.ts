@@ -44,7 +44,11 @@ export interface DispatchStepInput {
   activityType: string;
   activityVersion: number;
   inputs: Record<string, unknown>;
-  /** Temporal maximumAttempts for this activity; decides when a retryable failed outcome becomes final. */
+  /**
+   * Temporal maximumAttempts for this activity (the plan's retry policy). Tries up to this number are used only
+   * by "Worker Runtime not ready" failures; a failed outcome or a failure that may have run the activity becomes
+   * final at the Registry's own `maximumAttempts`, which is never above this (C-1).
+   */
   maximumAttempts: number;
 }
 
