@@ -114,6 +114,54 @@ Discard — `DELETE /workflows/:id/draft?draftId=<id>&expectedRevision=3`:
 - POST /api/v1/workflows/:id/executions
 - GET /api/v1/executions/:id
 - POST /api/v1/executions/:id/cancel
+- POST /api/v1/executions/:id/reconcile
+
+### Reconciling an execution (ADR-023)
+
+`POST /api/v1/executions/:id/reconcile` inspects the execution's
+orchestration workflow now and applies the same rules as the Control Plane
+Worker's automatic scan, including the two-stage `not_found` confirmation and
+the namespace-wide breaker. There is no manual override: when the workflow is
+`not_found`, the endpoint also describes (read-only) up to 19 other active
+executions' workflows, and returns `SUSPECTED_MISCONFIGURATION` without
+changing anything if at least 3, and at least half, of all inspected
+workflows are missing.
+
+- **Access:** Owners only, through the dedicated permission
+  `execution:reconcile` (L4.5). `execution:cancel` alone does not grant it.
+  CSRF header required. No body.
+- **Response:** 200 `ExecutionReconciliationDto` with these fields:
+  - `outcome`:
+    - `reconciled_failed`: FAILED with category
+      `ORCHESTRATION_WORKFLOW_UNAVAILABLE`;
+    - `reconciled_cancelled`: the workflow was cancelled after a ForgeOps
+      cancel;
+    - `already_terminal`;
+    - `workflow_running`;
+    - `deferred`.
+  - `workflowState`: `running`, `completed`, `failed`, `cancelled`,
+    `terminated`, `timed_out`, `continued_as_new`, `not_found` or
+    `unknown`; `null` if the workflow could not be inspected.
+  - `deferReason`:
+    - `TEMPORAL_UNAVAILABLE`
+    - `NOT_STARTED`
+    - `NOT_FOUND_UNCONFIRMED`: run again at least 60 s later;
+    - `SUSPECTED_MISCONFIGURATION`
+    - `WORKFLOW_COMPLETED`
+    - `UNKNOWN_STATUS`
+  - `executionStatus`
+  - `manualInterventionRequired`: true for `WORKFLOW_COMPLETED`,
+    `UNKNOWN_STATUS` and `SUSPECTED_MISCONFIGURATION`.
+  - `detail`
+- **Guarantees:**
+  - It never starts a workflow.
+  - It never changes an approval decision.
+  - It never fails an execution because of a Temporal outage.
+- **Audit:** every outcome is audited (`execution.reconciled`,
+  `execution.reconciliation_skipped` or `execution.reconciliation_deferred`)
+  with the Owner as actor.
+- **Errors:** 403 `FORBIDDEN`, 404 `EXECUTION_NOT_FOUND`.
+- **Privacy:** no Temporal identifiers or error text in the response.
 
 ### Starting an execution (ADR-005)
 
@@ -193,6 +241,70 @@ Errors:
   (cancelled, failed). Nothing is recorded.
 - 403 `SELF_APPROVAL_FORBIDDEN` (audited as a security event), 403
   `FORBIDDEN`, 404 `APPROVAL_NOT_FOUND`.
+
+Undecidable requests (L4.5): a request that is still PENDING when its
+execution ends becomes `CANCELLED`.
+- **Reason.** The cancel path keeps "The execution was cancelled." Any other
+  terminal state gives "The execution ended (<status>) before a decision was
+  made."
+- **Not a decision.** It is not a rejection and records no decider.
+- **Reads and lists.** The request stays readable (`GET /approvals/:id`) and
+  listable (`?status=CANCELLED`). It never appears under `?status=PENDING`,
+  and has `canDecide: false`.
+- **Deciding it.** Approve or reject answers 409 `APPROVAL_ALREADY_DECIDED`
+  with `details.status: "CANCELLED"`.
+- **Never changed.** APPROVED, REJECTED and EXPIRED requests are never
+  changed.
+
+### Approval signal delivery (L4.3)
+
+Operator visibility and recovery for committed decisions whose Temporal
+signal is not confirmed yet. Lifecycle, attention rules and the manual
+procedure: `docs/FAILURE_HANDLING.md` §8.
+
+- GET /api/v1/approvals/signal-deliveries?attention=true|false&page&pageSize
+  (`system:read`: Owners and Operators). Returns `SignalDeliveryOverviewDto`:
+  a page of undelivered APPROVED / REJECTED decisions, oldest first, plus
+  a `summary`.
+  - Each item has these fields:
+    - `approvalId`, `executionId`, `workflowId`, `workflowName`, `stepId`,
+      `stepName`, `decision`;
+    - `decidedAt` and `ageSeconds`;
+    - `attempts` and `lastAttemptAt`;
+    - `nextAttemptAt`, the earliest time of the next automatic attempt;
+    - `lastError`, a stable code: `TEMPORAL_UNAVAILABLE`,
+      `WORKFLOW_UNAVAILABLE`, `EXECUTION_NOT_FOUND` or `UNKNOWN`;
+    - `attention`, a list of reasons: `stuck`, `repeated_failures`,
+      `workflow_unavailable`.
+  - Items never contain step inputs, the rejection reason or the comment.
+  - `attention=true` returns only the decisions that need attention.
+  - The `summary` holds the pending count, the attention count, a count
+    per reason, `oldestPendingAgeSeconds`, `maxAttempts` and the
+    configured thresholds.
+- POST /api/v1/approvals/:id/signal-delivery/retry
+  (`execution:approve`: Owners only; CSRF header required; no body).
+  - Runs one delivery attempt now for the decision that is already
+    committed. It never changes the decision; any body is ignored.
+  - The row is claimed exactly as the redelivery scan claims it (row lock
+    with `SKIP LOCKED`, attempt counted). It therefore cannot overlap a
+    scan or another retry.
+  - Response 200 `SignalRetryResultDto` with a `result`:
+    - `delivered`: the interpreter received the decision.
+    - `not_needed`: the execution no longer waits for it.
+    - `failed`: `error` gives the code. The decision stays committed and
+      automatic redelivery continues. `WORKFLOW_UNAVAILABLE` and
+      `EXECUTION_NOT_FOUND` need manual investigation.
+    - `in_progress`: another attempt was claimed less than 15 s ago, or
+      the row is locked by another claimer.
+    - `not_eligible`: `ineligibleReason` is `NOT_DECIDED` (PENDING,
+      EXPIRED or CANCELLED) or `ALREADY_DELIVERED`. An already delivered
+      signal is never sent again.
+  - Every request is audited:
+    - `approval.signal_retry_requested`, in the claim transaction;
+    - `approval.signal_retry_completed`, after the attempt.
+  - Errors: 403 `FORBIDDEN`, 404 `APPROVAL_NOT_FOUND`.
+- The response never contains Temporal identifiers, addresses or error
+  text.
 
 ## 6. Audit APIs
 

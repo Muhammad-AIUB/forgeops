@@ -86,3 +86,302 @@ for the Worker Runtime (ADR-021 §4.8).
 - Advanced recovery strategies.
 - Execution replay tooling.
 - Failure notifications.
+
+## 8. Approval Signal Delivery (L4, L4.1, L4.3)
+
+A human approval decision commits first. The Temporal signal that resumes
+the interpreter is sent after the commit. This section covers what happens
+when that signal does not arrive. API details: `docs/API_DESIGN.md`,
+"Approval signal delivery".
+
+### Lifecycle
+
+Columns of `approval_requests`, owned by the Approvals module:
+
+1. **Committed, undelivered.** The decision transaction sets `status`
+   (APPROVED / REJECTED) and leaves `signal_delivered_at` NULL. The API
+   responds 200 at this point.
+2. **Claimed attempt.** A claimer counts the attempt in `signal_attempts`
+   and stamps `signal_last_attempt_at`. The claim is an atomic UPDATE under
+   a row lock with `SKIP LOCKED`. There are three kinds of claimer:
+   - the deciding API process, once, right after the commit;
+   - the Control Plane Worker scan, every 15 s;
+   - an operator retry.
+3. **Delivered.** After Execution confirms the signal, or reports that the
+   execution no longer waits for it, `signal_delivered_at` is set. It is
+   set only while it is still NULL, and never before success.
+4. **Failed attempt.** The row stays undelivered. `signal_last_error`
+   records a stable code:
+   - `TEMPORAL_UNAVAILABLE`
+   - `WORKFLOW_UNAVAILABLE`
+   - `EXECUTION_NOT_FOUND`
+   - `UNKNOWN`
+
+   The row returns to step 2 when its backoff has passed.
+
+Delivery is at-least-once, not exactly-once. A crash between the signal
+and the marker sends the signal again, which is harmless: the interpreter
+keeps one decision per step and verifies it against the committed record.
+Recovery never changes `status`, `decided_by`, `decided_at`, `reason` or
+`comment`.
+
+### Retry and backoff
+
+- The first automatic attempt is due 10 s after the decision, or earlier
+  through the post-commit attempt.
+- After `n` attempts, the next one is due `10 s · 2^(n−1)` later, capped
+  at 5 min.
+- There is **no attempt cap**. A decision is never abandoned. Thresholds
+  only make it visible.
+- Each attempt is bounded: connect 5 s, plus a signal deadline of 5 s.
+
+### Stuck-delivery detection
+
+An undelivered decision needs operator attention when at least one of these
+holds:
+
+| Reason | Condition | Configuration (validated at startup) |
+|---|---|---|
+| `stuck` | undelivered for at least the threshold since `decided_at` | `APPROVAL_SIGNAL_STUCK_AFTER_SECONDS`, default 900, range 60–604800 |
+| `repeated_failures` | `signal_attempts` ≥ the threshold | `APPROVAL_SIGNAL_ATTENTION_ATTEMPTS`, default 5, range 2–1000 |
+| `workflow_unavailable` | `signal_last_error` is `WORKFLOW_UNAVAILABLE` or `EXECUTION_NOT_FOUND` | — |
+
+Normal backoff is not reported as stuck. With the defaults, the first five
+attempts take about 5 minutes, so a short Temporal outage that the retries
+absorb never reaches the 15-minute threshold. The rules live in one pure
+module (`apps/api/src/modules/approvals/signal-delivery.ts`). The API
+listing, the summary and the health check all use it.
+
+### Operator visibility
+
+- **API.** `GET /api/v1/approvals/signal-deliveries?attention=true`
+  (`system:read`) returns each decision and a summary: counts per reason,
+  the oldest age and the highest attempt count.
+- **Health.** `GET /api/v1/system/health` has its own component,
+  `approval-signal-delivery`. It is `down` only while a decision needs
+  attention, which makes the overall status `degraded`, never `unhealthy`.
+  It is also visible under Settings → System.
+  - `GET /api/v1/health` is liveness only and stays `ok`.
+  - `control-plane-worker` (task queue pollers) is a separate component.
+    A worker that is up does not hide a stuck decision.
+- **Logs** (Pino JSON). Every attempt logs `approvalId`, `executionId`,
+  `workflowId` (ForgeOps workflow), `stepId` and `attempt`. Logs never
+  contain step inputs, reasons, comments, tokens or Temporal error text.
+  The events are:
+
+  | `event` | Level | When |
+  |---|---|---|
+  | `approval_signal.delivered` | info | Delivery succeeded; includes `sinceDecisionMs` |
+  | `approval_signal.delivery_failed` | warn | A retryable error, with `error` |
+  | `approval_signal.workflow_unavailable` | error | The execution or its workflow is gone |
+  | `approval_signal.summary` | warn / info | Worker summary, see below |
+
+  The Control Plane Worker logs `approval_signal.summary` after each scan,
+  with pending, attention, per-reason counts, oldest age and max attempts:
+  - as a warning when attention is needed: at once when the count changes,
+    otherwise every 5 min;
+  - as info while decisions wait normally;
+  - once more when attention clears.
+- **Audit.** These events are written to the audit trail:
+  - `approval.signal_undeliverable` (warning), once each time a row's error
+    becomes `WORKFLOW_UNAVAILABLE` or `EXECUTION_NOT_FOUND`;
+  - `approval.signal_retry_requested` and `approval.signal_retry_completed`,
+    for every operator retry.
+
+  Temporary outages are not audited; logs cover them.
+
+### Temporal workflow missing
+
+Temporal reports `WorkflowNotFoundError` when the workflow never existed,
+was already closed, or was removed by retention. The common local cause is
+a restarted in-memory `temporal server start-dev`. The adapter turns this
+into `EXECUTION_NOT_ACTIVE`, which is stored as `WORKFLOW_UNAVAILABLE`.
+ForgeOps then does the following:
+
+- keeps the decision committed and unchanged;
+- never marks it delivered;
+- never starts a new workflow for the old execution;
+- flags it immediately (`workflow_unavailable`);
+- writes one audit event;
+- keeps retrying every 5 min. A failed RPC is not proof of permanent
+  loss: for example, a wrong namespace that is later corrected recovers on
+  its own.
+
+### Manual recovery procedure
+
+1. List what needs attention:
+   `GET /api/v1/approvals/signal-deliveries?attention=true`. Note
+   `lastError`, `attempts` and `ageSeconds`.
+2. For `TEMPORAL_UNAVAILABLE` or `UNKNOWN`:
+   - Check `GET /api/v1/system/health`: `temporal` and
+     `control-plane-worker` should be up.
+   - Restore Temporal or the worker.
+   - Then either wait for the next automatic attempt (`nextAttemptAt`), or
+     call `POST /api/v1/approvals/:id/signal-delivery/retry` as an Owner.
+   - The result is `delivered` or `not_needed`.
+3. For `WORKFLOW_UNAVAILABLE` or `EXECUTION_NOT_FOUND`:
+   - Confirm in the private Temporal UI or CLI (ADR-017) that workflow
+     `execution-<executionId>` does not exist in the configured namespace.
+     A retry that returns `failed` with the same error confirms the API's
+     view.
+   - If the namespace or address was wrong, fix the configuration and
+     retry.
+   - If the workflow is really gone, the execution cannot resume.
+     Orchestration reconciliation (ADR-023, see §9) ends it as FAILED with
+     `ORCHESTRATION_WORKFLOW_UNAVAILABLE`:
+     - **Automatically**, within about 5 minutes for a terminated workflow,
+       and about 10 minutes for a workflow that is not found.
+     - **At once**, with `POST /api/v1/executions/:id/reconcile` as an
+       Owner. A not-found workflow needs a second call at least 60 s later.
+   - The approval decision stays committed and unchanged. The next delivery
+     attempt then records the signal as `not_needed`, because the execution
+     has ended, and the item leaves the attention list.
+   - Do not cancel such an execution to "unstick" it. Before L4.4 that left
+     it in `CANCELLING` forever (observed in the L4.3 live check); now
+     reconciliation also ends that case as FAILED, but cancel adds nothing.
+   - Do not edit `approval_requests` or `executions` by hand.
+
+### Limitations
+
+- Reconciliation of executions whose workflow is gone (§9, ADR-023) is
+  implemented, but ADR-023 is still **Proposed**. It needs the owner's
+  approval.
+- Nothing pushes an alert: visibility relies on the health component,
+  structured logs and the API. No paid monitoring service is used.
+- Automatic redelivery runs only in the Control Plane Worker. While that
+  process is down, the summary log stops. The health component and the
+  API still report the backlog from the database.
+- `signal_last_error` keeps the last failure code after a later success,
+  as history. Only undelivered rows are reported.
+- Thresholds are per process (environment). The API and the Control Plane
+  Worker should use the same values.
+
+## 9. Orchestration Reconciliation (L4.4, ADR-023)
+
+### Why an execution can become orphaned
+
+The interpreter workflow is the only thing that moves an execution to a
+terminal state. If the workflow goes away before it records the outcome,
+nothing else finishes the execution. Causes include:
+
+- `temporal workflow terminate`;
+- a restarted in-memory dev server;
+- retention;
+- an interpreter failure outside its own handling, for example a state
+  activity that exhausts its retries.
+
+Before L4.4 such an execution stayed RUNNING, WAITING_FOR_APPROVAL or
+CANCELLING forever.
+
+### How permanent loss is identified
+
+`TemporalGateway.describeWorkflow` asks Temporal for the workflow's status.
+Only Temporal's own answer counts; an RPC error is never treated as loss.
+
+| Temporal says | Execution |
+|---|---|
+| running / paused | unchanged |
+| terminated, failed, timed out | FAILED (`ORCHESTRATION_WORKFLOW_UNAVAILABLE`) |
+| cancelled, execution CANCELLING | CANCELLED (normal cancellation semantics) |
+| cancelled, no ForgeOps cancel | FAILED |
+| not found, confirmed by a second check ≥ 60 s later | FAILED |
+| not found for ≥ 3 executions and ≥ half of those inspected (one scan, or the operator endpoint's read-only probe of other active workflows) | unchanged: suspected wrong namespace or address (error log) |
+| completed, but execution not terminal | unchanged: deferred, needs investigation |
+| continued-as-new / unknown | unchanged: deferred, needs investigation |
+| unreachable / deadline / any error | unchanged: deferred, retried next run |
+
+### Who changes what
+
+- `ExecutionReconciliationService`, in the Execution module, gathers the
+  evidence.
+- `ExecutionControlService.failOrphanedExecution` applies the transition in
+  one transaction under the execution row lock. In that transaction it:
+  - re-reads the status;
+  - transitions to FAILED;
+  - fails the current step;
+  - writes the audit events;
+  - sends the terminal notification.
+- Approvals, the Temporal gateway and the Worker Runtime never write
+  execution state.
+- No replacement workflow is ever started.
+
+### Approval decisions stay immutable
+
+- Reconciliation never touches approval rows. APPROVED stays APPROVED,
+  REJECTED stays REJECTED and EXPIRED stays EXPIRED.
+- Reconciliation does not mark the signal delivered.
+- A request still PENDING when its execution ends becomes CANCELLED
+  (L4.5): reason "The execution ended (<status>) before a decision was
+  made.", audit `approval.cancelled` with `reasonCode: EXECUTION_TERMINAL`.
+  - Approvals performs this write; Execution only announces the terminal
+    state after its commit.
+  - If that cleanup fails, it rolls back completely and the execution stays
+    FAILED.
+  - The worker tick's sweep retries it.
+- The approval audit (`approval.*`) and the execution audit (`execution.*`)
+  stay separate records.
+
+### Duplicate and concurrent reconciliation
+
+- Every path takes the execution row lock and re-reads the status. A
+  second worker, an operator request, an interpreter timeout and an API
+  cancel therefore serialise.
+- Exactly one terminal transition wins. The others are skipped
+  (`already_terminal`) or refused by the state machine (409).
+
+### Trigger and cost
+
+- The Control Plane Worker's existing 15 s tick runs the scan after approval
+  redelivery.
+- It reads active executions with a workflow id that have not changed for
+  2 min. It inspects at most 20 per run, and each execution at most every
+  5 min, per process.
+- Confirmation, throttling and audit-once state lives in memory, so a
+  restart only delays work.
+
+### Visibility
+
+- **Execution detail.** It shows FAILED with `failureCategory`
+  `ORCHESTRATION_WORKFLOW_UNAVAILABLE` and a fixed reason, and the
+  requester is notified.
+- **Audit events:**
+  - `execution.orchestration_workflow_lost`
+  - `execution.failed`
+  - `execution.reconciled`
+  - `execution.reconciliation_skipped`
+  - `execution.reconciliation_deferred`
+- **Logs.** `execution_reconciliation.*` events, and the worker's
+  `execution_reconciliation.run` when a run changed or flagged something.
+- **Operator endpoint.** `POST /api/v1/executions/:id/reconcile` (permission
+  `execution:reconcile`, Owners only) answers
+  with the outcome, `workflowState`, `deferReason` and
+  `manualInterventionRequired`.
+
+### Operator procedure
+
+1. Look for executions that failed with category
+   `ORCHESTRATION_WORKFLOW_UNAVAILABLE`, and for
+   `execution.reconciliation_deferred` audit events.
+2. For `WORKFLOW_COMPLETED` or `UNKNOWN_STATUS`:
+   - Inspect the workflow `execution-<executionId>` in the private Temporal
+     UI (ADR-017).
+   - The execution stays unchanged on purpose; record the incident.
+3. For `SUSPECTED_MISCONFIGURATION`, check `TEMPORAL_NAMESPACE` and
+   `TEMPORAL_ADDRESS` of the API and the Control Plane Worker.
+4. Running the work again means starting a new execution. Terminal
+   executions never restart.
+
+### Limitations
+
+- ADR-023 is Proposed and awaits the owner's approval.
+- Detection needs a running Control Plane Worker, or an Owner request with
+  `execution:reconcile`.
+- The pending-approval sweep also needs the Control Plane Worker; the
+  post-commit cleanup covers the normal case.
+- Each active execution costs one extra `describe` RPC every 5 minutes.
+- The misconfiguration breaker needs at least 3 executions in one scan.
+  With one or two active executions, a wrong namespace is only stopped by
+  the 60 s confirmation, and only if the configuration is fixed within
+  that window.
+- Not every Temporal failure can be recovered automatically: completed or
+  unknown workflows need a human.

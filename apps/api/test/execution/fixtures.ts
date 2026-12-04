@@ -5,6 +5,7 @@ import {
   temporalWorkflowIdFor,
   type ComponentHealthDto,
   type ExecutionSnapshot,
+  type OrchestrationWorkflowState,
   type WorkflowStep,
 } from '@forgeops/contracts';
 import { TemporalGateway, type ApprovalDecisionSignal } from '../../src/modules/execution/temporal/temporal-gateway';
@@ -25,6 +26,10 @@ export class FakeTemporalGateway extends TemporalGateway {
   onStart: ((snapshot: ExecutionSnapshot) => Promise<void>) | null = null;
   /** When set, signalApprovalDecision waits for this promise first (a slow or hanging Temporal). */
   signalGate: Promise<void> | null = null;
+  /** Workflow lifecycle per executionId reported by describeWorkflow (default: running). */
+  workflowStates = new Map<string, OrchestrationWorkflowState>();
+  failDescribe: Error | null = null;
+  describes: string[] = [];
 
   reset(): void {
     this.enabled = true;
@@ -35,6 +40,9 @@ export class FakeTemporalGateway extends TemporalGateway {
     this.health = null;
     this.onStart = null;
     this.signalGate = null;
+    this.workflowStates = new Map();
+    this.failDescribe = null;
+    this.describes = [];
   }
 
   async startExecution(snapshot: ExecutionSnapshot): Promise<{ temporalWorkflowId: string }> {
@@ -47,6 +55,11 @@ export class FakeTemporalGateway extends TemporalGateway {
     if (this.signalGate) await this.signalGate;
     if (this.failSignal) throw this.failSignal;
     this.signals.push({ executionId, signal });
+  }
+  async describeWorkflow(executionId: string): Promise<OrchestrationWorkflowState> {
+    this.describes.push(executionId);
+    if (this.failDescribe) throw this.failDescribe;
+    return this.workflowStates.get(executionId) ?? 'running';
   }
   async cancelExecution(executionId: string): Promise<void> {
     if (this.failCancel) throw this.failCancel;

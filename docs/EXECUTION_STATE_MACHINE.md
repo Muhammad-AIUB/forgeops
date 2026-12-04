@@ -35,6 +35,12 @@ Rules:
 - Cancellation begins with CANCELLING.
 - Successfully stopped executions become CANCELLED.
 - Execution timeout results in TIMED_OUT.
+- An active execution whose Temporal workflow is definitely gone becomes FAILED with failure category
+  `ORCHESTRATION_WORKFLOW_UNAVAILABLE`. "Gone" means terminated, failed or timed out outside the
+  interpreter, cancelled without a ForgeOps cancel, or confirmed not found. A cancelled workflow of a
+  CANCELLING execution finishes as CANCELLED. A workflow that completed, or whose state cannot be
+  determined, leaves the execution unchanged and is reported for investigation. Applied only by the
+  Execution module's reconciliation under the execution row lock (ADR-023, proposed).
 
 ## 4. Terminal States
 

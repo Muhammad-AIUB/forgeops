@@ -26,6 +26,7 @@ import type { ApprovalDecisionSignal } from '../../src/modules/execution/tempora
 import { TemporalClientGateway } from '../../src/modules/execution/temporal/temporal-client.gateway';
 import { loadConfig } from '../../src/common/config/config';
 import { AppError } from '../../src/common/errors/app-error';
+import { classifySignalError } from '../../src/modules/approvals/signal-delivery';
 
 /**
  * Interpreter workflow tests against a local, ephemeral Temporal dev server started from the already
@@ -472,10 +473,72 @@ describe('TemporalClientGateway (against the ephemeral test server)', () => {
       await expect(gateway.startExecution(snap)).resolves.toEqual({ temporalWorkflowId: temporalWorkflowIdFor(snap.executionId) });
       // Signalling / cancelling an unknown execution is a 409, not a crash.
       await expect(gateway.cancelExecution(randomUUID())).rejects.toMatchObject({ statusCode: 409, code: 'EXECUTION_NOT_ACTIVE' });
+      // L4.3: a late signal to the closed workflow is reported the same way, never as an outage.
+      const late = await gateway.signalApprovalDecision(snap.executionId, decision('deploy', 'late', 'APPROVED')).catch((e: unknown) => e);
+      expect(late).toMatchObject({ statusCode: 409, code: 'EXECUTION_NOT_ACTIVE' });
+      expect(classifySignalError(late)).toBe('WORKFLOW_UNAVAILABLE');
     } finally {
       await gateway.onApplicationShutdown();
     }
   });
+
+  it('a signal for a workflow that never existed is WORKFLOW_UNAVAILABLE, not an outage (L4.3)', async () => {
+    const gateway = gatewayFor(env.address);
+    try {
+      const error = await gateway.signalApprovalDecision(randomUUID(), decision('deploy', 'missing', 'APPROVED')).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect(error).toMatchObject({ statusCode: 409, code: 'EXECUTION_NOT_ACTIVE' });
+      expect(classifySignalError(error)).toBe('WORKFLOW_UNAVAILABLE');
+      // Temporal details stay inside the adapter.
+      expect((error as Error).message).toBe('The execution is not running in the orchestration engine.');
+    } finally {
+      await gateway.onApplicationShutdown();
+    }
+  });
+
+  it('describeWorkflow reports the real lifecycle: running, terminated, completed, not_found (ADR-023)', async () => {
+    const gateway = gatewayFor(env.address);
+    const lost = snapshot([{ id: 'deploy', approval: true }]);
+    const finished = snapshot([{ id: 'deploy', approval: true }]);
+    try {
+      const h1 = harness();
+      const first = await withWorker(
+        h1,
+        async () => {
+          await gateway.startExecution(lost);
+          await h1.approvalRequested('deploy');
+          const running = await gateway.describeWorkflow(lost.executionId);
+          // Lost while waiting for approval, e.g. `temporal workflow terminate` by an operator.
+          await env.client.workflow.getHandle(temporalWorkflowIdFor(lost.executionId)).terminate('L4.4 test');
+          return { running, terminated: await gateway.describeWorkflow(lost.executionId) };
+        },
+        CONTROL_PLANE_TASK_QUEUE,
+      );
+      const h2 = harness();
+      const completed = await withWorker(
+        h2,
+        async () => {
+          await gateway.startExecution(finished);
+          const approvalId = await h2.approvalRequested('deploy');
+          await gateway.signalApprovalDecision(finished.executionId, decision('deploy', approvalId, 'APPROVED'));
+          await env.client.workflow.getHandle(temporalWorkflowIdFor(finished.executionId)).result();
+          return gateway.describeWorkflow(finished.executionId);
+        },
+        CONTROL_PLANE_TASK_QUEUE,
+      );
+      expect({ ...first, completed }).toEqual({ running: 'running', terminated: 'terminated', completed: 'completed' });
+      // A terminated interpreter recorded nothing after its last activity: no terminal state was reported.
+      expect(h1.calls).not.toContain('completeExecution');
+      expect(await gateway.describeWorkflow(randomUUID())).toBe('not_found');
+    } finally {
+      await gateway.onApplicationShutdown();
+    }
+  });
+
+  it('describeWorkflow is uncertain (503), never not_found, when Temporal cannot be reached', async () => {
+    const unreachable = gatewayFor('127.0.0.1:1');
+    await expect(unreachable.describeWorkflow(randomUUID())).rejects.toMatchObject({ statusCode: 503, code: 'TEMPORAL_UNAVAILABLE' });
+  }, 30_000);
 
   it('cancelExecution requests cancellation; the interpreter cleans up', async () => {
     const gateway = gatewayFor(env.address);
@@ -494,6 +557,8 @@ describe('TemporalClientGateway (against the ephemeral test server)', () => {
       );
       expect(error).toBeInstanceOf(WorkflowFailedError);
       expect(h.calls.slice(-2)).toEqual(['cancelPendingApprovals', 'markCancelled']);
+      // ADR-023: an intentional cancel is reported as `cancelled`, which reconciliation finishes as CANCELLED.
+      expect(await gateway.describeWorkflow(snap.executionId)).toBe('cancelled');
     } finally {
       await gateway.onApplicationShutdown();
     }

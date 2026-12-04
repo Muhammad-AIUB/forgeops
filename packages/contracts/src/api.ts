@@ -433,6 +433,122 @@ export const listApprovalsQuerySchema = paginationQuerySchema.extend({
 export const approveRequestSchema = z.object({ comment: z.string().trim().max(1000).optional() }).strict();
 export const rejectRequestSchema = z.object({ reason: z.string().trim().min(3, 'A rejection reason is required').max(1000) }).strict();
 
+// ---------- Approval signal delivery (L4.3) ----------
+/**
+ * Why the latest delivery attempt of a committed decision failed. Stable codes only: no Temporal error text,
+ * addresses or identifiers. WORKFLOW_UNAVAILABLE and EXECUTION_NOT_FOUND cannot be fixed by retrying alone.
+ */
+export const SIGNAL_DELIVERY_ERRORS = ['TEMPORAL_UNAVAILABLE', 'WORKFLOW_UNAVAILABLE', 'EXECUTION_NOT_FOUND', 'UNKNOWN'] as const;
+export type SignalDeliveryError = (typeof SIGNAL_DELIVERY_ERRORS)[number];
+
+/** Why an undelivered decision needs an operator to look at it (several can apply). */
+export const SIGNAL_ATTENTION_REASONS = ['stuck', 'repeated_failures', 'workflow_unavailable'] as const;
+export type SignalAttentionReason = (typeof SIGNAL_ATTENTION_REASONS)[number];
+
+/** A committed APPROVED / REJECTED decision whose signal has not been confirmed yet. No step inputs, reason or comment. */
+export interface PendingSignalDeliveryDto {
+  approvalId: string;
+  executionId: string;
+  workflowId: string;
+  workflowName: string;
+  stepId: string;
+  stepName: string;
+  decision: 'APPROVED' | 'REJECTED';
+  decidedAt: string;
+  /** Seconds since the decision committed. */
+  ageSeconds: number;
+  /** Claimed delivery attempts so far. */
+  attempts: number;
+  lastAttemptAt: string | null;
+  /** Earliest time the automatic redelivery scan may try again (it runs every 15 s). */
+  nextAttemptAt: string;
+  lastError: SignalDeliveryError | null;
+  /** Empty while the decision is retrying normally. */
+  attention: SignalAttentionReason[];
+}
+
+export interface SignalDeliverySummaryDto {
+  /** Committed decisions whose signal is not confirmed yet. */
+  pending: number;
+  /** Pending decisions with at least one attention reason. */
+  attention: number;
+  stuck: number;
+  repeatedFailures: number;
+  workflowUnavailable: number;
+  oldestPendingAgeSeconds: number | null;
+  maxAttempts: number;
+  thresholds: { stuckAfterSeconds: number; attentionAttempts: number };
+  checkedAt: string;
+}
+
+export interface SignalDeliveryOverviewDto extends Page<PendingSignalDeliveryDto> {
+  summary: SignalDeliverySummaryDto;
+}
+
+export const listSignalDeliveriesQuerySchema = paginationQuerySchema.extend({
+  /** true: only decisions that need attention. */
+  attention: z.enum(['true', 'false']).optional(),
+});
+
+export const SIGNAL_RETRY_RESULTS = ['delivered', 'not_needed', 'failed', 'in_progress', 'not_eligible'] as const;
+export type SignalRetryResult = (typeof SIGNAL_RETRY_RESULTS)[number];
+
+/** Outcome of an operator retry. It only redelivers the decision already committed; it never changes it. */
+export interface SignalRetryResultDto {
+  approvalId: string;
+  result: SignalRetryResult;
+  detail: string;
+  /** Set when result is `failed`. */
+  error: SignalDeliveryError | null;
+  /** Set when result is `not_eligible`. */
+  ineligibleReason: 'NOT_DECIDED' | 'ALREADY_DELIVERED' | null;
+  /** Claimed attempts after this request. */
+  attempts: number;
+  delivered: boolean;
+}
+
+// ---------- Orchestration reconciliation (L4.4, ADR-023) ----------
+/** Lifecycle of an execution's Temporal workflow, as far as ForgeOps reports it. No Temporal identifiers. */
+export const ORCHESTRATION_WORKFLOW_STATES = [
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+  'terminated',
+  'timed_out',
+  'continued_as_new',
+  'not_found',
+  'unknown',
+] as const;
+export type OrchestrationWorkflowState = (typeof ORCHESTRATION_WORKFLOW_STATES)[number];
+
+export const RECONCILIATION_OUTCOMES = ['reconciled_failed', 'reconciled_cancelled', 'already_terminal', 'workflow_running', 'deferred'] as const;
+export type ReconciliationOutcome = (typeof RECONCILIATION_OUTCOMES)[number];
+
+/** Why reconciliation left the execution unchanged although it is not known to be healthy. */
+export const RECONCILIATION_DEFER_REASONS = [
+  'TEMPORAL_UNAVAILABLE',
+  'NOT_STARTED',
+  'NOT_FOUND_UNCONFIRMED',
+  'SUSPECTED_MISCONFIGURATION',
+  'WORKFLOW_COMPLETED',
+  'UNKNOWN_STATUS',
+] as const;
+export type ReconciliationDeferReason = (typeof RECONCILIATION_DEFER_REASONS)[number];
+
+export interface ExecutionReconciliationDto {
+  executionId: string;
+  outcome: ReconciliationOutcome;
+  /** null when the workflow could not be inspected (Temporal unavailable) or was never started. */
+  workflowState: OrchestrationWorkflowState | null;
+  deferReason: ReconciliationDeferReason | null;
+  /** Execution status after this request. */
+  executionStatus: ExecutionStatus;
+  /** True when an operator still has to investigate (deferred for a reason retrying will not fix). */
+  manualInterventionRequired: boolean;
+  detail: string;
+}
+
 // ---------- Audit ----------
 export interface AuditEventDto {
   id: string;
@@ -507,7 +623,7 @@ export interface DashboardSummaryDto {
 export type HealthStatus = 'healthy' | 'degraded' | 'unhealthy';
 
 export interface ComponentHealthDto {
-  name: 'database' | 'temporal' | 'control-plane-worker' | 'worker-runtime' | 'activity-registry';
+  name: 'database' | 'temporal' | 'control-plane-worker' | 'worker-runtime' | 'activity-registry' | 'approval-signal-delivery';
   status: 'up' | 'down' | 'unknown';
   detail: string;
   latencyMs: number | null;
