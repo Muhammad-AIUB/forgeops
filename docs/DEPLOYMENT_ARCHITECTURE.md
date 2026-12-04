@@ -88,7 +88,7 @@ Failure and recovery: API restarts are stateless; worker restarts resume from Te
 
 **Can be prepared and verified today (done in this release):**
 - Release gate for PR #2 (CI green on every job).
-- ADR-023 operator/scan consistency fix with tests; ADR-023 accepted.
+- ADR-023 operator/scan consistency fix with tests (the namespace-wide breaker now applies on both paths). ADR-023 remains **Proposed** pending explicit owner approval.
 - Temporal TLS + API key support (`TEMPORAL_TLS`, `TEMPORAL_API_KEY`) and a configurable API bind address (`HOST`), required by any networked Temporal and any container platform.
 - `apps/web/vercel.json` (monorepo build, SPA fallback that never swallows `/api/*`, security headers, immutable asset caching).
 - Env var classification, deployment steps and runbook.
