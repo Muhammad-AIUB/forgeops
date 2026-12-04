@@ -26,6 +26,7 @@ import type { ApprovalDecisionSignal } from '../../src/modules/execution/tempora
 import { TemporalClientGateway } from '../../src/modules/execution/temporal/temporal-client.gateway';
 import { loadConfig } from '../../src/common/config/config';
 import { AppError } from '../../src/common/errors/app-error';
+import { classifySignalError } from '../../src/modules/approvals/signal-delivery';
 
 /**
  * Interpreter workflow tests against a local, ephemeral Temporal dev server started from the already
@@ -472,6 +473,24 @@ describe('TemporalClientGateway (against the ephemeral test server)', () => {
       await expect(gateway.startExecution(snap)).resolves.toEqual({ temporalWorkflowId: temporalWorkflowIdFor(snap.executionId) });
       // Signalling / cancelling an unknown execution is a 409, not a crash.
       await expect(gateway.cancelExecution(randomUUID())).rejects.toMatchObject({ statusCode: 409, code: 'EXECUTION_NOT_ACTIVE' });
+      // L4.3: a late signal to the closed workflow is reported the same way, never as an outage.
+      const late = await gateway.signalApprovalDecision(snap.executionId, decision('deploy', 'late', 'APPROVED')).catch((e: unknown) => e);
+      expect(late).toMatchObject({ statusCode: 409, code: 'EXECUTION_NOT_ACTIVE' });
+      expect(classifySignalError(late)).toBe('WORKFLOW_UNAVAILABLE');
+    } finally {
+      await gateway.onApplicationShutdown();
+    }
+  });
+
+  it('a signal for a workflow that never existed is WORKFLOW_UNAVAILABLE, not an outage (L4.3)', async () => {
+    const gateway = gatewayFor(env.address);
+    try {
+      const error = await gateway.signalApprovalDecision(randomUUID(), decision('deploy', 'missing', 'APPROVED')).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect(error).toMatchObject({ statusCode: 409, code: 'EXECUTION_NOT_ACTIVE' });
+      expect(classifySignalError(error)).toBe('WORKFLOW_UNAVAILABLE');
+      // Temporal details stay inside the adapter.
+      expect((error as Error).message).toBe('The execution is not running in the orchestration engine.');
     } finally {
       await gateway.onApplicationShutdown();
     }

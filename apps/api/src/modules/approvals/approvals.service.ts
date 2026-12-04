@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger, type BeforeApplicationShutdown, type OnModuleInit } from '@nestjs/common';
-import { and, asc, count, desc, eq, gt, inArray, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gt, inArray, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
 import {
   findActivity,
@@ -8,9 +8,16 @@ import {
   type ApprovalStatus,
   type listApprovalsQuerySchema,
   type Page,
+  type PendingSignalDeliveryDto,
   type RiskLevel,
+  type SignalDeliveryError,
+  type SignalDeliveryOverviewDto,
+  type SignalDeliverySummaryDto,
+  type SignalRetryResultDto,
+  type listSignalDeliveriesQuerySchema,
 } from '@forgeops/contracts';
 import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
+import { APP_CONFIG, type AppConfig } from '../../common/config/config';
 import { DRIZZLE, type Database } from '../../common/database/database.module';
 import { AppError } from '../../common/errors/app-error';
 import { offsetOf, toPage } from '../../common/http/pagination';
@@ -19,6 +26,13 @@ import { ExecutionService } from '../execution/execution.service';
 import { IdentityDirectoryService } from '../identity/identity-directory.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { approvalRequests, type ApprovalRequestRow } from './approvals.schema';
+import {
+  classifySignalError,
+  isUnrecoverableSignalError,
+  nextSignalAttemptAt,
+  signalAttentionReasons,
+  type SignalAttentionPolicy,
+} from './signal-delivery';
 
 export interface CreateApprovalRequestInput {
   executionId: string;
@@ -37,6 +51,7 @@ export interface CreateApprovalRequestInput {
 }
 
 export type ListApprovalsQuery = z.output<typeof listApprovalsQuerySchema>;
+export type ListSignalDeliveriesQuery = z.output<typeof listSignalDeliveriesQuerySchema>;
 
 export type ApprovalDecision =
   | { decision: 'APPROVED'; comment?: string }
@@ -50,6 +65,18 @@ interface DecisionSignal {
   decision: 'APPROVED' | 'REJECTED';
   decidedBy: string;
   reason: string | null;
+}
+
+/** Correlation data for one claimed attempt (logs and audit only; never part of the signal payload). */
+interface AttemptContext {
+  workflowId: string;
+  attempt: number;
+  decidedAt: Date;
+}
+
+interface AttemptResult {
+  outcome: SignalDeliveryOutcome;
+  error: SignalDeliveryError | null;
 }
 
 export type SignalDeliveryOutcome = 'delivered' | 'not_needed' | 'failed';
@@ -76,8 +103,55 @@ export type RedeliveryOptions = Partial<Record<keyof typeof REDELIVERY_DEFAULTS,
 /** How long API shutdown waits for in-flight post-commit signal attempts before connections close. */
 const SHUTDOWN_DELIVERY_WAIT_MS = 10_000;
 
+/**
+ * An attempt claimed this recently may still be running (connect 5 s + signal deadline 5 s, plus margin), so an
+ * operator retry reports `in_progress` instead of starting a second, overlapping attempt (L4.3).
+ */
+export const SIGNAL_ATTEMPT_IN_FLIGHT_MS = 15_000;
+
+const DECIDED_STATUSES = ['APPROVED', 'REJECTED'] as const;
+
 function approvalNotFound(): AppError {
   return AppError.notFound('Approval', 'APPROVAL_NOT_FOUND');
+}
+
+const RETRY_DETAIL: Record<SignalRetryResultDto['result'], string> = {
+  delivered: 'The committed decision was delivered to its execution.',
+  not_needed: 'The execution no longer waits for this approval; nothing had to be delivered.',
+  failed: 'The delivery attempt failed. The decision stays committed and automatic redelivery continues.',
+  in_progress: 'Another delivery attempt for this decision is in progress. Check again shortly.',
+  not_eligible: 'There is nothing to redeliver for this approval.',
+};
+
+const FAILED_DETAIL: Record<SignalDeliveryError, string> = {
+  TEMPORAL_UNAVAILABLE:
+    'The orchestration engine is unavailable. The decision stays committed and automatic redelivery continues.',
+  WORKFLOW_UNAVAILABLE:
+    'The execution no longer exists in the orchestration engine, so the decision cannot be delivered. The decision stays committed; manual investigation is required (docs/FAILURE_HANDLING.md).',
+  EXECUTION_NOT_FOUND:
+    'The execution record no longer exists, so the decision cannot be delivered. Manual investigation is required (docs/FAILURE_HANDLING.md).',
+  UNKNOWN: 'The delivery attempt failed for an unexpected reason. The decision stays committed and automatic redelivery continues.',
+};
+
+const INELIGIBLE_DETAIL = {
+  NOT_DECIDED: 'Only an APPROVED or REJECTED decision has a signal to deliver.',
+  ALREADY_DELIVERED: 'The decision was already delivered; it is not sent again.',
+} as const;
+
+function retryResult(
+  approvalId: string,
+  result: SignalRetryResultDto['result'],
+  fields: {
+    attempts: number;
+    delivered?: boolean;
+    error?: SignalDeliveryError | null;
+    ineligibleReason?: 'NOT_DECIDED' | 'ALREADY_DELIVERED';
+  },
+): SignalRetryResultDto {
+  const error = fields.error ?? null;
+  const ineligibleReason = fields.ineligibleReason ?? null;
+  const detail = error ? FAILED_DETAIL[error] : ineligibleReason ? INELIGIBLE_DETAIL[ineligibleReason] : RETRY_DETAIL[result];
+  return { approvalId, result, detail, error, ineligibleReason, attempts: fields.attempts, delivered: fields.delivered ?? false };
 }
 
 function isExpired(row: Pick<ApprovalRequestRow, 'status' | 'expiresAt'>, now = new Date()): boolean {
@@ -112,13 +186,21 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
   /** Post-commit signal attempts started by `decide` that have not finished yet. */
   private readonly inFlightDeliveries = new Set<Promise<void>>();
 
+  private readonly attentionPolicy: SignalAttentionPolicy;
+
   constructor(
     @Inject(DRIZZLE) private readonly db: Database,
+    @Inject(APP_CONFIG) config: AppConfig,
     private readonly executions: ExecutionService,
     private readonly directory: IdentityDirectoryService,
     private readonly audit: AuditService,
     private readonly notifications: NotificationsService,
-  ) {}
+  ) {
+    this.attentionPolicy = {
+      stuckAfterMs: config.APPROVAL_SIGNAL_STUCK_AFTER_SECONDS * 1000,
+      attentionAttempts: config.APPROVAL_SIGNAL_ATTENTION_ATTEMPTS,
+    };
+  }
 
   onModuleInit(): void {
     // Approvals → Execution only: Execution tells registered listeners about cancellations.
@@ -366,7 +448,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
    */
   async decide(approvalId: string, decision: ApprovalDecision, user: AuthUser, ctx: RequestContext): Promise<ApprovalDto> {
     if (!hasPermission(user.role, 'execution:approve')) throw AppError.forbidden();
-    let committed: DecisionSignal;
+    let committed: { signal: DecisionSignal; workflowId: string; decidedAt: Date };
     try {
       committed = await this.db.transaction(async (tx) => {
         const [row] = await tx.select().from(approvalRequests).where(eq(approvalRequests.id, approvalId)).for('update');
@@ -384,9 +466,10 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
 
         const reason = decision.decision === 'REJECTED' ? decision.reason : null;
         const comment = decision.decision === 'APPROVED' ? (decision.comment ?? null) : null;
+        const decidedAt = new Date();
         const [updated] = await tx
           .update(approvalRequests)
-          .set({ status: decision.decision, decidedBy: user.id, decidedAt: new Date(), reason, comment, signalDeliveredAt: null })
+          .set({ status: decision.decision, decidedBy: user.id, decidedAt, reason, comment, signalDeliveredAt: null })
           .where(and(eq(approvalRequests.id, row.id), eq(approvalRequests.status, 'PENDING')))
           .returning({ id: approvalRequests.id });
         // Cannot happen while the row lock is held; kept so a decision can never overwrite a final status.
@@ -419,12 +502,16 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
           tx,
         );
         return {
-          approvalId: row.id,
-          executionId: row.executionId,
-          stepId: row.stepId,
-          decision: decision.decision,
-          decidedBy: user.id,
-          reason,
+          signal: {
+            approvalId: row.id,
+            executionId: row.executionId,
+            stepId: row.stepId,
+            decision: decision.decision,
+            decidedBy: user.id,
+            reason,
+          },
+          workflowId: row.workflowId,
+          decidedAt,
         };
       });
     } catch (err) {
@@ -442,7 +529,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
       }
       throw err;
     }
-    this.startPostCommitDelivery(committed);
+    this.startPostCommitDelivery(committed.signal, { workflowId: committed.workflowId, decidedAt: committed.decidedAt });
     return this.get(approvalId, user);
   }
 
@@ -495,25 +582,201 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         decidedBy: approvalRequests.decidedBy,
         decidedAt: approvalRequests.decidedAt,
         reason: approvalRequests.reason,
+        workflowId: approvalRequests.workflowId,
+        attempt: approvalRequests.signalAttempts,
       });
     claimed.sort((a, b) => (a.decidedAt?.getTime() ?? 0) - (b.decidedAt?.getTime() ?? 0));
 
     const result: RedeliveryResult = { delivered: 0, notNeeded: 0, failed: 0 };
     for (const row of claimed) {
-      if (!row.decidedBy) continue; // excluded by approval_requests_decided_by_check
-      const outcome = await this.deliverClaimedSignal({
-        approvalId: row.approvalId,
-        executionId: row.executionId,
-        stepId: row.stepId,
-        decision: row.status as 'APPROVED' | 'REJECTED',
-        decidedBy: row.decidedBy,
-        reason: row.reason,
-      });
+      if (!row.decidedBy || !row.decidedAt) continue; // excluded by approval_requests_decided_by_check
+      const { outcome } = await this.deliverClaimedSignal(
+        {
+          approvalId: row.approvalId,
+          executionId: row.executionId,
+          stepId: row.stepId,
+          decision: row.status as 'APPROVED' | 'REJECTED',
+          decidedBy: row.decidedBy,
+          reason: row.reason,
+        },
+        { workflowId: row.workflowId, attempt: row.attempt, decidedAt: row.decidedAt },
+      );
       if (outcome === 'delivered') result.delivered++;
       else if (outcome === 'not_needed') result.notNeeded++;
       else result.failed++;
     }
     return result;
+  }
+
+  // ---------------------------------------------------------------- signal delivery observability (L4.3)
+
+  /**
+   * Aggregate state of undelivered decision signals: counts per attention reason and the oldest age.
+   * Derived from the outbox columns in one query on the partial index of undelivered decisions.
+   */
+  async getSignalDeliverySummary(now = new Date()): Promise<SignalDeliverySummaryDto> {
+    const { stuckAfterMs, attentionAttempts } = this.attentionPolicy;
+    const stuckBefore = new Date(now.getTime() - stuckAfterMs).toISOString();
+    const stuck = sql`${approvalRequests.decidedAt} <= ${stuckBefore}::timestamptz`;
+    const repeated = sql`${approvalRequests.signalAttempts} >= ${attentionAttempts}`;
+    const unavailable = sql`${approvalRequests.signalLastError} in ('WORKFLOW_UNAVAILABLE', 'EXECUTION_NOT_FOUND')`;
+    const [row] = await this.db
+      .select({
+        pending: sql<number>`count(*)::int`,
+        attention: sql<number>`(count(*) filter (where ${stuck} or ${repeated} or ${unavailable}))::int`,
+        stuck: sql<number>`(count(*) filter (where ${stuck}))::int`,
+        repeatedFailures: sql<number>`(count(*) filter (where ${repeated}))::int`,
+        workflowUnavailable: sql<number>`(count(*) filter (where ${unavailable}))::int`,
+        oldest: sql<string | null>`min(${approvalRequests.decidedAt})`,
+        maxAttempts: sql<number>`coalesce(max(${approvalRequests.signalAttempts}), 0)::int`,
+      })
+      .from(approvalRequests)
+      .where(this.undeliveredDecisions());
+    const oldest = row?.oldest ? new Date(row.oldest) : null;
+    return {
+      pending: row?.pending ?? 0,
+      attention: row?.attention ?? 0,
+      stuck: row?.stuck ?? 0,
+      repeatedFailures: row?.repeatedFailures ?? 0,
+      workflowUnavailable: row?.workflowUnavailable ?? 0,
+      oldestPendingAgeSeconds: oldest ? Math.max(0, Math.floor((now.getTime() - oldest.getTime()) / 1000)) : null,
+      maxAttempts: row?.maxAttempts ?? 0,
+      thresholds: { stuckAfterSeconds: stuckAfterMs / 1000, attentionAttempts },
+      checkedAt: now.toISOString(),
+    };
+  }
+
+  /** Undelivered decision signals, oldest first, with the summary. Optionally only those needing attention. */
+  async listSignalDeliveries(query: ListSignalDeliveriesQuery): Promise<SignalDeliveryOverviewDto> {
+    const now = new Date();
+    const conditions: SQL[] = [this.undeliveredDecisions()];
+    if (query.attention === 'true') {
+      const stuckBefore = new Date(now.getTime() - this.attentionPolicy.stuckAfterMs).toISOString();
+      conditions.push(sql`(${approvalRequests.decidedAt} <= ${stuckBefore}::timestamptz
+        or ${approvalRequests.signalAttempts} >= ${this.attentionPolicy.attentionAttempts}
+        or ${approvalRequests.signalLastError} in ('WORKFLOW_UNAVAILABLE', 'EXECUTION_NOT_FOUND'))`);
+    }
+    const where = and(...conditions);
+    const [rows, totals, summary] = await Promise.all([
+      this.db
+        .select()
+        .from(approvalRequests)
+        .where(where)
+        .orderBy(asc(approvalRequests.decidedAt), asc(approvalRequests.id))
+        .limit(query.pageSize)
+        .offset(offsetOf(query.page, query.pageSize)),
+      this.db.select({ total: count() }).from(approvalRequests).where(where),
+      this.getSignalDeliverySummary(now),
+    ]);
+    return { ...toPage(rows.map((r) => this.toPendingDelivery(r, now)), totals[0]?.total ?? 0, query.page, query.pageSize), summary };
+  }
+
+  /**
+   * Operator recovery (L4.3): one immediate delivery attempt for a decision that is already committed.
+   * It never changes the decision: only the outbox columns are written, and only for an APPROVED / REJECTED
+   * row whose signal is still undelivered. The row is claimed exactly like a redelivery scan claims it
+   * (row lock, attempt counted, timestamp set), so it cannot overlap a scan or another operator retry:
+   *   - row locked by another claimer, or an attempt claimed within the last 15 s → `in_progress`;
+   *   - not decided (PENDING / EXPIRED / CANCELLED) or already delivered → `not_eligible`;
+   *   - otherwise one attempt runs now and its real result is returned (`delivered`, `not_needed`, `failed`).
+   * A failed attempt leaves the row undelivered; automatic redelivery continues. Every request is audited.
+   */
+  async retrySignalDelivery(approvalId: string, user: AuthUser, ctx: RequestContext): Promise<SignalRetryResultDto> {
+    if (!hasPermission(user.role, 'execution:approve')) throw AppError.forbidden();
+    const now = new Date();
+    const auditBase = { actor: ctx.actor, targetType: 'approval', targetId: approvalId, requestId: ctx.requestId };
+
+    type Claim =
+      | { kind: 'claimed'; signal: DecisionSignal; context: AttemptContext; previousError: SignalDeliveryError | null }
+      | { kind: 'done'; result: SignalRetryResultDto };
+    const claim = await this.db.transaction(async (tx): Promise<Claim> => {
+      const [row] = await tx.select().from(approvalRequests).where(eq(approvalRequests.id, approvalId)).for('update', { skipLocked: true });
+      const finish = async (
+        result: SignalRetryResultDto,
+        metadata: Record<string, unknown>,
+      ): Promise<Claim> => {
+        await this.audit.record(
+          { ...auditBase, action: 'approval.signal_retry_requested', outcome: 'failure', severity: 'info', metadata: { result: result.result, ...metadata } },
+          tx,
+        );
+        return { kind: 'done', result };
+      };
+      if (!row) {
+        const [exists] = await tx.select({ attempts: approvalRequests.signalAttempts }).from(approvalRequests).where(eq(approvalRequests.id, approvalId));
+        if (!exists) throw approvalNotFound();
+        return finish(retryResult(approvalId, 'in_progress', { attempts: exists.attempts }), { lockedBy: 'another claimer' });
+      }
+      const base = { attempts: row.signalAttempts, delivered: row.signalDeliveredAt !== null };
+      const meta = { executionId: row.executionId, stepId: row.stepId, status: row.status };
+      if (row.status !== 'APPROVED' && row.status !== 'REJECTED') {
+        return finish(retryResult(approvalId, 'not_eligible', { ...base, ineligibleReason: 'NOT_DECIDED' }), meta);
+      }
+      if (row.signalDeliveredAt !== null) {
+        return finish(retryResult(approvalId, 'not_eligible', { ...base, ineligibleReason: 'ALREADY_DELIVERED' }), meta);
+      }
+      if (row.signalLastAttemptAt !== null && now.getTime() - row.signalLastAttemptAt.getTime() < SIGNAL_ATTEMPT_IN_FLIGHT_MS) {
+        return finish(retryResult(approvalId, 'in_progress', base), { ...meta, lastAttemptAt: row.signalLastAttemptAt.toISOString() });
+      }
+      if (!row.decidedBy || !row.decidedAt) throw approvalNotFound(); // excluded by approval_requests_decided_by_check
+
+      const [claimed] = await tx
+        .update(approvalRequests)
+        .set({ signalAttempts: sql`${approvalRequests.signalAttempts} + 1`, signalLastAttemptAt: now })
+        .where(
+          and(
+            eq(approvalRequests.id, row.id),
+            inArray(approvalRequests.status, [...DECIDED_STATUSES]),
+            isNull(approvalRequests.signalDeliveredAt),
+          ),
+        )
+        .returning({ attempt: approvalRequests.signalAttempts });
+      if (!claimed) throw approvalNotFound(); // cannot happen while the row lock is held
+      await this.audit.record(
+        {
+          ...auditBase,
+          action: 'approval.signal_retry_requested',
+          metadata: { result: 'attempting', ...meta, attempt: claimed.attempt, previousError: row.signalLastError },
+        },
+        tx,
+      );
+      return {
+        kind: 'claimed',
+        signal: {
+          approvalId: row.id,
+          executionId: row.executionId,
+          stepId: row.stepId,
+          decision: row.status,
+          decidedBy: row.decidedBy,
+          reason: row.reason,
+        },
+        context: { workflowId: row.workflowId, attempt: claimed.attempt, decidedAt: row.decidedAt },
+        previousError: row.signalLastError,
+      };
+    });
+    if (claim.kind === 'done') return claim.result;
+
+    const { outcome, error } = await this.deliverClaimedSignal(claim.signal, claim.context);
+    const [after] = await this.db
+      .select({ delivered: sql<boolean>`${approvalRequests.signalDeliveredAt} is not null` })
+      .from(approvalRequests)
+      .where(eq(approvalRequests.id, approvalId));
+    const result =
+      outcome === 'failed'
+        ? retryResult(approvalId, 'failed', { attempts: claim.context.attempt, delivered: false, error })
+        : retryResult(approvalId, outcome, { attempts: claim.context.attempt, delivered: after?.delivered ?? false });
+    await this.audit.record({
+      ...auditBase,
+      action: 'approval.signal_retry_completed',
+      outcome: outcome === 'failed' ? 'failure' : 'success',
+      severity: outcome === 'failed' ? 'warning' : 'info',
+      metadata: { result: result.result, executionId: claim.signal.executionId, stepId: claim.signal.stepId, attempt: claim.context.attempt, error },
+    });
+    return result;
+  }
+
+  /** Committed human decisions whose signal is not confirmed yet (matches the partial index). */
+  private undeliveredDecisions(): SQL {
+    return and(inArray(approvalRequests.status, [...DECIDED_STATUSES]), isNull(approvalRequests.signalDeliveredAt))!;
   }
 
   // ---------------------------------------------------------------- helpers
@@ -523,10 +786,15 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
    * tracked (shutdown drains it, tests await it) and never rejects. It is only a fast path: the committed row
    * stays undelivered until an attempt succeeds, so the redelivery scan covers every way this one can fail.
    */
-  private startPostCommitDelivery(signal: DecisionSignal): void {
-    const attempt = this.attemptPostCommitDelivery(signal).catch((err: unknown) => {
+  private startPostCommitDelivery(signal: DecisionSignal, context: Omit<AttemptContext, 'attempt'>): void {
+    const attempt = this.attemptPostCommitDelivery(signal, context).catch((err: unknown) => {
       this.logger.warn(
-        { approvalId: signal.approvalId, code: err instanceof AppError ? err.code : 'UNKNOWN' },
+        {
+          event: 'approval_signal.post_commit_failed',
+          approvalId: signal.approvalId,
+          executionId: signal.executionId,
+          code: err instanceof AppError ? err.code : 'UNKNOWN',
+        },
         'Post-commit approval signal attempt failed; it will be redelivered',
       );
     });
@@ -534,7 +802,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
     void attempt.finally(() => this.inFlightDeliveries.delete(attempt));
   }
 
-  private async attemptPostCommitDelivery(signal: DecisionSignal): Promise<void> {
+  private async attemptPostCommitDelivery(signal: DecisionSignal, context: Omit<AttemptContext, 'attempt'>): Promise<void> {
     // Claim only a never-attempted row: if a redelivery scan claimed it first, that scan owns the attempt.
     const [claimed] = await this.db
       .update(approvalRequests)
@@ -546,27 +814,51 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
           isNull(approvalRequests.signalLastAttemptAt),
         ),
       )
-      .returning({ id: approvalRequests.id });
+      .returning({ attempt: approvalRequests.signalAttempts });
     if (!claimed) return;
-    await this.deliverClaimedSignal(signal);
+    await this.deliverClaimedSignal(signal, { ...context, attempt: claimed.attempt });
   }
 
   /**
    * One delivery attempt for a committed decision whose row the caller has already claimed (attempt counted).
-   * Never throws: the decision is final, so a failure is left for redelivery. The delivered marker is written
-   * only after Execution confirmed the outcome, and only while it is still NULL.
+   * Never throws: the decision is final, so a failure is recorded (stable code only) and left for redelivery.
+   * The delivered marker is written only after Execution confirmed the outcome, and only while it is still NULL.
+   * The signal payload is built field by field, so correlation data never reaches Temporal.
    */
-  private async deliverClaimedSignal(signal: DecisionSignal): Promise<SignalDeliveryOutcome> {
+  private async deliverClaimedSignal(signal: DecisionSignal, context: AttemptContext): Promise<AttemptResult> {
+    const fields = {
+      approvalId: signal.approvalId,
+      executionId: signal.executionId,
+      workflowId: context.workflowId,
+      stepId: signal.stepId,
+      attempt: context.attempt,
+    };
     let outcome: SignalDeliveryOutcome;
     try {
-      const result = await this.executions.deliverApprovalDecision(signal);
+      const result = await this.executions.deliverApprovalDecision({
+        approvalId: signal.approvalId,
+        executionId: signal.executionId,
+        stepId: signal.stepId,
+        decision: signal.decision,
+        decidedBy: signal.decidedBy,
+        reason: signal.reason,
+      });
       outcome = result === 'signalled' ? 'delivered' : 'not_needed';
     } catch (err) {
-      this.logger.warn(
-        { approvalId: signal.approvalId, executionId: signal.executionId, code: err instanceof AppError ? err.code : 'UNKNOWN' },
-        'Approval decision is committed but its signal failed; it will be redelivered',
-      );
-      return 'failed';
+      const error = classifySignalError(err);
+      await this.recordSignalFailure(signal, context, error);
+      if (isUnrecoverableSignalError(error)) {
+        this.logger.error(
+          { event: 'approval_signal.workflow_unavailable', ...fields, error },
+          'Approval decision is committed but its execution can no longer receive it; operator attention required',
+        );
+      } else {
+        this.logger.warn(
+          { event: 'approval_signal.delivery_failed', ...fields, error },
+          'Approval decision is committed but its signal failed; it will be redelivered',
+        );
+      }
+      return { outcome: 'failed', error };
     }
     try {
       await this.db
@@ -575,9 +867,83 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         .where(and(eq(approvalRequests.id, signal.approvalId), isNull(approvalRequests.signalDeliveredAt)));
     } catch (err) {
       // The marker stays NULL, so redelivery sends the (harmless) signal again.
-      this.logger.warn({ approvalId: signal.approvalId, code: err instanceof AppError ? err.code : 'UNKNOWN' }, 'Could not record approval signal delivery');
+      this.logger.warn(
+        { event: 'approval_signal.marker_failed', ...fields, code: err instanceof AppError ? err.code : 'UNKNOWN' },
+        'Could not record approval signal delivery',
+      );
+      return { outcome, error: null };
     }
-    return outcome;
+    this.logger.log(
+      { event: 'approval_signal.delivered', ...fields, outcome, sinceDecisionMs: Date.now() - context.decidedAt.getTime() },
+      outcome === 'delivered' ? 'Approval decision signal delivered' : 'Approval decision signal no longer needed',
+    );
+    return { outcome, error: null };
+  }
+
+  /**
+   * Stores the stable error code of a failed attempt. When a row's error first becomes unrecoverable
+   * (workflow or execution gone), an audit event is written in the same transaction, so the condition is
+   * recorded once per change, not on every 5-minute retry. Best effort: a failure here is only logged.
+   */
+  private async recordSignalFailure(signal: DecisionSignal, context: AttemptContext, error: SignalDeliveryError): Promise<void> {
+    try {
+      await this.db.transaction(async (tx) => {
+        const [changed] = await tx
+          .update(approvalRequests)
+          .set({ signalLastError: error })
+          .where(
+            and(
+              eq(approvalRequests.id, signal.approvalId),
+              isNull(approvalRequests.signalDeliveredAt),
+              or(isNull(approvalRequests.signalLastError), ne(approvalRequests.signalLastError, error)),
+            ),
+          )
+          .returning({ id: approvalRequests.id });
+        if (changed && isUnrecoverableSignalError(error)) {
+          await this.audit.record(
+            {
+              actor: null,
+              action: 'approval.signal_undeliverable',
+              targetType: 'approval',
+              targetId: signal.approvalId,
+              outcome: 'failure',
+              severity: 'warning',
+              metadata: { executionId: signal.executionId, stepId: signal.stepId, decision: signal.decision, attempt: context.attempt, error },
+            },
+            tx,
+          );
+        }
+      });
+    } catch (err) {
+      this.logger.warn(
+        { event: 'approval_signal.error_not_recorded', approvalId: signal.approvalId, code: err instanceof AppError ? err.code : 'UNKNOWN' },
+        'Could not record the approval signal failure',
+      );
+    }
+  }
+
+  private toPendingDelivery(row: ApprovalRequestRow, now: Date): PendingSignalDeliveryDto {
+    const decidedAt = row.decidedAt ?? row.requestedAt;
+    const state = { decidedAt, attempts: row.signalAttempts, lastError: row.signalLastError };
+    return {
+      approvalId: row.id,
+      executionId: row.executionId,
+      workflowId: row.workflowId,
+      workflowName: row.workflowName,
+      stepId: row.stepId,
+      stepName: row.stepName,
+      decision: row.status as 'APPROVED' | 'REJECTED',
+      decidedAt: decidedAt.toISOString(),
+      ageSeconds: Math.max(0, Math.floor((now.getTime() - decidedAt.getTime()) / 1000)),
+      attempts: row.signalAttempts,
+      lastAttemptAt: row.signalLastAttemptAt?.toISOString() ?? null,
+      nextAttemptAt: nextSignalAttemptAt(
+        { decidedAt, attempts: row.signalAttempts, lastAttemptAt: row.signalLastAttemptAt },
+        REDELIVERY_DEFAULTS,
+      ).toISOString(),
+      lastError: row.signalLastError,
+      attention: signalAttentionReasons(state, this.attentionPolicy, now),
+    };
   }
 
   private async toDtos(rows: ApprovalRequestRow[], user: AuthUser): Promise<ApprovalDto[]> {

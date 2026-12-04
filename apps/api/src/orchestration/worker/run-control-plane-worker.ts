@@ -48,7 +48,9 @@ export async function runControlPlaneWorker(config: AppConfig): Promise<void> {
     });
     logger.log(`Control Plane Worker polling task queue "${CONTROL_PLANE_TASK_QUEUE}" in namespace "${config.TEMPORAL_NAMESPACE}"`);
     const approvals = app.get(ApprovalsService);
-    const stopRedelivery = startApprovalSignalRedelivery(() => approvals.redeliverPendingDecisions(), logger);
+    const stopRedelivery = startApprovalSignalRedelivery(() => approvals.redeliverPendingDecisions(), logger, {
+      summarize: () => approvals.getSignalDeliverySummary(),
+    });
     try {
       await worker.run();
     } finally {

@@ -29,6 +29,13 @@
       "when": 1796056219273,
       "tag": "0003_approval_decision_signal_outbox",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796072511749,
+      "tag": "0004_approval_signal_last_error",
+      "breakpoints": true
     }
   ]
 }

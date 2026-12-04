@@ -27,6 +27,14 @@ const configSchema = z.object({
   DISPATCH_PRIVATE_KEY_PATH: z.string().default('../../.secrets/control-plane-ed25519.pem'),
   WORKER_RUNTIME_PUBLIC_KEY_PATH: z.string().default('../../.secrets/worker-runtime-ed25519.pub.pem'),
   APPROVAL_TIMEOUT_SECONDS: z.coerce.number().int().min(60).default(24 * 60 * 60),
+  /**
+   * A committed approval decision whose signal is still undelivered this long after the decision needs
+   * operator attention (L4.3). The default (15 min) is well past the ~5 min that the first five backoff
+   * attempts take, so a short Temporal outage that the retries absorb is not reported as stuck.
+   */
+  APPROVAL_SIGNAL_STUCK_AFTER_SECONDS: z.coerce.number().int().min(60).max(7 * 24 * 60 * 60).default(15 * 60),
+  /** Failed delivery attempts after which an undelivered decision needs operator attention (L4.3). */
+  APPROVAL_SIGNAL_ATTENTION_ATTEMPTS: z.coerce.number().int().min(2).max(1000).default(5),
   APP_VERSION: z.string().default('0.1.0'),
   GIT_COMMIT: z.string().optional(),
   /**

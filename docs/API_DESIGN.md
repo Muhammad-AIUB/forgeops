@@ -194,6 +194,56 @@ Errors:
 - 403 `SELF_APPROVAL_FORBIDDEN` (audited as a security event), 403
   `FORBIDDEN`, 404 `APPROVAL_NOT_FOUND`.
 
+### Approval signal delivery (L4.3)
+
+Operator visibility and recovery for committed decisions whose Temporal
+signal is not confirmed yet. Lifecycle, attention rules and the manual
+procedure: `docs/FAILURE_HANDLING.md` §8.
+
+- GET /api/v1/approvals/signal-deliveries?attention=true|false&page&pageSize
+  (`system:read`: Owners and Operators). Returns `SignalDeliveryOverviewDto`:
+  a page of undelivered APPROVED / REJECTED decisions, oldest first, plus
+  a `summary`.
+  - Each item has these fields:
+    - `approvalId`, `executionId`, `workflowId`, `workflowName`, `stepId`,
+      `stepName`, `decision`;
+    - `decidedAt` and `ageSeconds`;
+    - `attempts` and `lastAttemptAt`;
+    - `nextAttemptAt`, the earliest time of the next automatic attempt;
+    - `lastError`, a stable code: `TEMPORAL_UNAVAILABLE`,
+      `WORKFLOW_UNAVAILABLE`, `EXECUTION_NOT_FOUND` or `UNKNOWN`;
+    - `attention`, a list of reasons: `stuck`, `repeated_failures`,
+      `workflow_unavailable`.
+  - Items never contain step inputs, the rejection reason or the comment.
+  - `attention=true` returns only the decisions that need attention.
+  - The `summary` holds the pending count, the attention count, a count
+    per reason, `oldestPendingAgeSeconds`, `maxAttempts` and the
+    configured thresholds.
+- POST /api/v1/approvals/:id/signal-delivery/retry
+  (`execution:approve`: Owners only; CSRF header required; no body).
+  - Runs one delivery attempt now for the decision that is already
+    committed. It never changes the decision; any body is ignored.
+  - The row is claimed exactly as the redelivery scan claims it (row lock
+    with `SKIP LOCKED`, attempt counted). It therefore cannot overlap a
+    scan or another retry.
+  - Response 200 `SignalRetryResultDto` with a `result`:
+    - `delivered`: the interpreter received the decision.
+    - `not_needed`: the execution no longer waits for it.
+    - `failed`: `error` gives the code. The decision stays committed and
+      automatic redelivery continues. `WORKFLOW_UNAVAILABLE` and
+      `EXECUTION_NOT_FOUND` need manual investigation.
+    - `in_progress`: another attempt was claimed less than 15 s ago, or
+      the row is locked by another claimer.
+    - `not_eligible`: `ineligibleReason` is `NOT_DECIDED` (PENDING,
+      EXPIRED or CANCELLED) or `ALREADY_DELIVERED`. An already delivered
+      signal is never sent again.
+  - Every request is audited:
+    - `approval.signal_retry_requested`, in the claim transaction;
+    - `approval.signal_retry_completed`, after the attempt.
+  - Errors: 403 `FORBIDDEN`, 404 `APPROVAL_NOT_FOUND`.
+- The response never contains Temporal identifiers, addresses or error
+  text.
+
 ## 6. Audit APIs
 
 - GET /api/v1/audit-events
