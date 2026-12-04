@@ -142,6 +142,24 @@ describe('System health and info (Feature 13)', () => {
     const live = await request(ctx.app.getHttpServer()).get('/api/v1/health').expect(200);
     expect(live.body).toEqual({ status: 'ok' });
   });
+
+  it('public readiness is 200 only when PostgreSQL and Temporal are both reachable, with no details', async () => {
+    const ready = await request(ctx.app.getHttpServer()).get('/api/v1/ready').expect(200);
+    expect(ready.body).toEqual({ status: 'ready' });
+
+    const checkedAt = new Date().toISOString();
+    gateway.health = [
+      { name: 'temporal', status: 'down', detail: 'cannot reach http://admin:hunter2@temporal.internal:7233', latencyMs: null, checkedAt },
+      { name: 'control-plane-worker', status: 'unknown', detail: 'n/a', latencyMs: null, checkedAt },
+    ];
+    const down = await request(ctx.app.getHttpServer()).get('/api/v1/ready').expect(503);
+    expect(down.body).toEqual({ status: 'not_ready' });
+
+    gateway.health = new Error('boom at temporal://user:pw@10.0.0.9:7233');
+    const failed = await request(ctx.app.getHttpServer()).get('/api/v1/ready').expect(503);
+    expect(failed.body).toEqual({ status: 'not_ready' });
+    expect(JSON.stringify(failed.body)).not.toMatch(/hunter2|10\.0\.0\.9|temporal/);
+  });
 });
 
 describe('System health with an unreachable Worker Runtime and the placeholder Temporal gateway', () => {
