@@ -1,11 +1,11 @@
 {
-  // Minimal config for a Node.js 20 + ESM Temporal smoke test.
+  // Minimal config for a Node.js 24 + ESM Temporal smoke test.
   "compilerOptions": {
     // File layout: TypeScript sources in src/, compiled JavaScript in dist/
     "rootDir": "./src",
     "outDir": "./dist",
 
-    // Node.js 20 with native ES Modules ("type": "module" in package.json)
+    // Node.js 24 with native ES Modules ("type": "module" in package.json)
     "module": "nodenext",
     "moduleResolution": "nodenext",
     "target": "es2022",

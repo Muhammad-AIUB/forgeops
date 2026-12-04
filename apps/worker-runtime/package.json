@@ -2,6 +2,9 @@
   "name": "@forgeops/worker-runtime",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "description": "Untrusted ForgeOps Worker Runtime: executes allowlisted, credential-free activities for signed one-time jobs (ADR-021). Holds no database, Temporal or API credentials.",
   "main": "dist/main.js",
   "scripts": {
@@ -16,7 +19,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^20.19.0",
+    "@types/node": "^24.19.0",
     "typescript": "5.9.3",
     "vitest": "4.1.12"
   }

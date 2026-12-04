@@ -65,7 +65,7 @@ The Worker Runtime must receive **no other variable**: no `DATABASE_URL`, no Tem
 Configuration is committed in `apps/web/vercel.json`. In the Vercel project:
 1. Import `Muhammad-AIUB/forgeops`; **Root Directory** `apps/web`; framework Vite (from `vercel.json`).
 2. Install `cd ../.. && npm ci`; build `cd ../.. && npm run build -w @forgeops/contracts && npm run build -w @forgeops/web`; output `dist` (all from `vercel.json`).
-3. **Node.js version:** the repository pins Node 20, which Vercel no longer builds (since 2026-10-01). Until the owner approves a move to Node 22/24 and CI passes on it, the Vercel build will fail. **(blocker)**
+3. **Node.js version:** the repository pins Node.js 24 (`.nvmrc` 24.23.0, root `package.json` `engines.node` = `24.x`). Vercel reads `engines` and builds with its latest 24.x; set the project's Node.js Version to 24.x as well so the two agree.
 4. Environment variables: none.
 5. When an API origin exists, add a same-origin proxy rewrite **before** the SPA fallback (not verified):
    ```json

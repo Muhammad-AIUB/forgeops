@@ -15,7 +15,7 @@ This guide runs the whole ForgeOps stack on one Windows machine. It is a **local
 
 ## 2. Prerequisites
 
-- Node.js **20.20** and npm 10 (Node 22-only packages are deliberately not used).
+- Node.js **24.x** (pinned in `.nvmrc`, currently 24.23.0; maintenance LTS until 2028-04-30) and the npm bundled with it (npm 11). With nvm-windows: `nvm install 24.23.0` then `nvm use 24.23.0`.
 - Rancher Desktop with the **dockerd (moby)** engine (spike plan §7.1). In each PowerShell session that uses Docker or Testcontainers:
   ```powershell
   $env:DOCKER_HOST = "npipe:////./pipe/docker_engine"

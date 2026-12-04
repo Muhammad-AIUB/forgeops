@@ -2,6 +2,9 @@
   "name": "@forgeops/api",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "description": "ForgeOps modular monolith API and Control Plane Worker (same codebase, ADR-021)",
   "main": "dist/main.js",
   "scripts": {
@@ -48,7 +51,7 @@
     "@testcontainers/postgresql": "11.14.0",
     "@types/cookie-parser": "1.4.10",
     "@types/express": "5.0.6",
-    "@types/node": "^20.19.0",
+    "@types/node": "^24.19.0",
     "@types/pg": "8.23.1",
     "@types/supertest": "7.2.1",
     "drizzle-kit": "0.31.11",
