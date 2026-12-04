@@ -33,7 +33,10 @@ export const CONTROL_PLANE_WRITE_BOUNDS: WriteBounds = {
   idleInTransactionTimeoutMs: 10_000,
 };
 
-/** The bounded transaction did not finish before its deadline. Its outcome is atomic: committed whole or not at all. */
+/**
+ * The bounded transaction did not finish before its deadline. Its outcome is atomic (committed whole or not at
+ * all) but unknown to the caller: the timeout does not prove a rollback.
+ */
 export class PersistenceTimeoutError extends Error {
   constructor() {
     super('Database write did not finish before its deadline');
@@ -46,9 +49,14 @@ export class PersistenceTimeoutError extends Error {
  * idle-in-transaction timeouts, and a hard client-side deadline that also covers waiting for a pool client.
  *
  * On the deadline the promise rejects with `PersistenceTimeoutError` and the client is released WITH an error,
- * so the pool destroys it instead of reusing it: the connection is closed, the server rolls back a transaction
- * that has not committed, and nothing continues on a client that other work could pick up. A commit that the
- * server completed just before the deadline stays committed (callers must be idempotent, as `recordStepResult` is).
+ * so the pool destroys it instead of reusing it: the connection is closed, the client sends no further statement,
+ * and nothing continues on a client that other work could pick up.
+ *
+ * The deadline does not prove a rollback. A COMMIT sent before it can still complete on the server after it; a
+ * statement already running continues on the server until its statement or lock timeout, and the server then
+ * rolls back an uncommitted transaction when it sees the closed connection; after a network interruption the
+ * server may not see the close, and ends the session only at its idle-in-transaction timeout. Callers must
+ * therefore be idempotent, as first-wins `recordStepResult` is.
  */
 export async function boundedTransaction<T>(pool: Pool, bounds: WriteBounds, fn: (tx: Tx) => Promise<T>): Promise<T> {
   let timedOut = false;

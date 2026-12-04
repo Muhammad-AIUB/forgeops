@@ -8,6 +8,8 @@ Evidence: `docs/security/ADR-021-SECURITY-ASSESSMENT.md` §11–§12, the final 
 §6. **Status (updated after the post-commit review):** the security work was committed locally as `86b93d3` (code)
 and `446686f` (documentation) on `chore/production-deployment-readiness`; neither is pushed, so CI has not run on
 them. The post-commit review fixes C-1–C-3 (assessment §13) are committed locally in the two commits that follow `446686f`; also not pushed.
+An independent review of those commits (assessment §14) found one Medium safety gap (Medium-1); its fix is committed
+locally as `ccad011` (documentation in the commit that follows it), **not pushed**.
 *(When this brief was first written, nothing had been committed.)*
 
 ## Decision 1 — Accept ADR-025?
@@ -200,3 +202,8 @@ or the other direction's key, stops the process at start-up.
 - Post-commit review residual (C-1): a dispatch try that Temporal itself times out (Control Plane Worker crash,
   heartbeat timeout) is retried up to the plan's try limit (6), because the activity cannot see why the previous try
   ended; in that rare case a step can run up to 6 times instead of 3 (at-least-once, as before).
+- Independent review (assessment §14): Medium-1 (a verified result that could not be recorded was retried up to 6 times
+  instead of the Registry's 3 or 2) and its hang gap (a database write that hung for more than 30 s ended through
+  Temporal's heartbeat timeout) are fixed in `ccad011` (committed locally, not pushed). No shared database setting changed. Open: Medium-2 ("not ready" tries use up
+  Temporal try numbers, so a job that runs after a restart may get fewer retries; safe direction), Low-1 (two socket
+  codes can follow delivery), Low-2 (unsigned 503 answers on plain http).

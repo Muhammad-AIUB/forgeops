@@ -246,6 +246,11 @@ Post-commit review (2026-12-05, assessment §13; committed locally after `446686
 - C-2 a malformed `WORKER_RUNTIME_URL` is a named configuration error instead of a raw TypeError that could print the value; query and fragment are refused; the Control Plane Worker loads configuration inside its error handler.
 - C-3 documentation of the instance-lock order corrected.
 
+Independent review of those commits (2026-12-05, assessment §14; follow-up committed locally as `ccad011`, documentation in the commit that follows it, **not pushed**):
+- Medium-1 fixed: after the Worker Runtime answered, a failure to record the verified result, to write the invalid-result audit event, or to check the result is retried only below the Registry's `maximumAttempts` (it had used the raised 6-try limit). Tested on real Temporal (`dispatch-restart.int.test.ts`) and real PostgreSQL (`execution-control.int.test.ts`, transaction rollback).
+- Medium-1 hang gap fixed (final review): heartbeats run until the dispatch try ends, and its database writes are bounded (`boundedTransaction`: SET LOCAL statement/lock/idle-in-transaction timeouts, pool connect timeout, 8 s deadline that destroys the connection; 9 s activity deadline), so a hung database cannot end the try through Temporal's heartbeat timeout. Tested on real PostgreSQL (`bounded-transaction.int.test.ts`, lock waits in `execution-control.int.test.ts`) and real Temporal (hung recording → 3 and 2 runs).
+- Open: Medium-2 ("not ready" tries use up Temporal try numbers), Low-1 (`EHOSTUNREACH`/`ENETUNREACH` after delivery), Low-2 (unsigned 503 on plain http), part of Low-3 (one weak C-1 unit test, test port race).
+
 ## Known issues and technical debt
 
 - The builder seeds its state once from the cached workflow; if the cache is stale when it opens, the first save is a (safe) 409 instead of showing the newer draft up front. Edits typed while "Load latest draft" is in flight are replaced by the loaded draft.
