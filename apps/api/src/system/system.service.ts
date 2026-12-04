@@ -35,6 +35,26 @@ export class SystemService {
     return { status: overallHealth(components), components };
   }
 
+  /**
+   * Public readiness: true only when PostgreSQL answers and Temporal reports `up`. Temporal disabled by
+   * configuration counts as not ready, because the API cannot start or signal executions without it.
+   * Concurrent probes share one in-flight check, so an unauthenticated caller cannot multiply dependency load.
+   */
+  ready(): Promise<boolean> {
+    this.readyInFlight ??= this.checkReady().finally(() => {
+      this.readyInFlight = null;
+    });
+    return this.readyInFlight;
+  }
+
+  private readyInFlight: Promise<boolean> | null = null;
+
+  private async checkReady(): Promise<boolean> {
+    const [database, orchestration] = await Promise.all([this.checkDatabase(), this.checkOrchestration()]);
+    const temporal = orchestration.find((c) => c.name === 'temporal');
+    return database.status === 'up' && temporal?.status === 'up';
+  }
+
   info(): SystemInfoDto {
     return {
       version: this.config.APP_VERSION,

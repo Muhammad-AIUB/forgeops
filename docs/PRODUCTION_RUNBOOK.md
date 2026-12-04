@@ -13,6 +13,7 @@
 ## 2. Verify a deployment
 
 - `GET /api/v1/health` → 200 `{"status":"ok"}` (liveness only; reports no dependency).
+- `GET /api/v1/ready` → 200 `{"status":"ready"}` only when PostgreSQL answers and Temporal is reachable; otherwise 503 `{"status":"not_ready"}` with no detail. Public, so it suits platform health checks and an external uptime monitor. It does **not** check the Control Plane Worker or the Worker Runtime (the API does not need them to serve requests); `/system/health` covers those. Concurrent probes share one check. Temporal disabled by configuration counts as not ready.
 - Signed in: `GET /api/v1/system/health` → each component `healthy`. It checks the database, Temporal reachability, Control Plane Worker pollers on the task queue, the Worker Runtime, the activity registry and approval signal delivery. It never returns credentials or stack traces.
 - `GET /api/v1/system/info` → version and commit match the release.
 - Run the checklist in `PRODUCTION_DEPLOYMENT.md` §5 with test accounts.
@@ -33,8 +34,9 @@ Key events:
 ## 4. Diagnose API failures
 
 1. `/api/v1/health` fails → the process is down or not routed: check the platform's deployment status and startup logs. `Invalid configuration: <FIELDS>` names the missing/invalid variables (values are never printed). `COOKIE_SECURE must be true in production` means exactly that.
-2. Health OK but `/system/health` shows `database` unhealthy → check `DATABASE_URL`, TLS, the provider's status, and whether compute is suspended (Neon Free suspends compute when its monthly CU-hours are used up).
-3. 5xx responses carry a request id; search logs for it. Users never see stack traces or SQL errors.
+2. `/api/v1/ready` returns 503 → PostgreSQL or Temporal is unreachable from the API; sign in and read `/system/health` to see which.
+3. Health OK but `/system/health` shows `database` unhealthy → check `DATABASE_URL`, TLS, the provider's status, and whether compute is suspended (Neon Free suspends compute when its monthly CU-hours are used up).
+4. 5xx responses carry a request id; search logs for it. Users never see stack traces or SQL errors.
 
 ## 5. Diagnose Temporal connectivity and worker failures
 
