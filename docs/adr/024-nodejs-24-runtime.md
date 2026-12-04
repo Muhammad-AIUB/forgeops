@@ -1,6 +1,6 @@
 # ADR-024: Node.js 24 Runtime
 
-- **Status:** Proposed (2026-12-04). Implemented and verified locally; becomes Accepted only when the owner approves Node.js 24 (the task suggested Node.js 22 as the initial target) and CI passes on the change.
+- **Status:** Proposed (2026-12-04). Implemented and verified locally; CI passed on all four jobs (run 47341184406, commit e0bae24). Becomes Accepted only when the owner approves Node.js 24 (the task suggested Node.js 22 as the initial target).
 - **Date recorded:** 2026-12-04
 - **Scope:** All workspaces, CI, local development, hosting
 - **Relates to:** [ADR-013](013-frontend-react-vite-spa.md), [ADR-018](018-testing-stack.md)
