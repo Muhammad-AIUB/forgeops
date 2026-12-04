@@ -158,6 +158,21 @@ describe('startApprovalSignalRedelivery', () => {
     });
   });
 
+  it('runs the pending-approval cleanup on every tick, logs only when it cancelled something, and survives failures (L4.5)', async () => {
+    const cleanupApprovals = vi.fn().mockResolvedValueOnce(0).mockResolvedValueOnce(2).mockRejectedValueOnce(new Error('db')).mockResolvedValue(0);
+    const log = logger();
+    const stop = startApprovalSignalRedelivery(vi.fn().mockResolvedValue(none), log, { intervalMs: 1_000, cleanupApprovals });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(log.log).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(log.log).toHaveBeenCalledWith({ event: 'approval.terminal_cleanup', cancelled: 2 }, expect.stringContaining('2 pending approval(s)'));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(log.warn).toHaveBeenCalledWith({ event: 'approval.terminal_cleanup_failed' }, expect.any(String));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(cleanupApprovals).toHaveBeenCalledTimes(4);
+    stop();
+  });
+
   it('never overlaps runs and survives a failing run', async () => {
     let release: () => void = () => undefined;
     const redeliver = vi

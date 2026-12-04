@@ -53,6 +53,7 @@ export async function runControlPlaneWorker(config: AppConfig): Promise<void> {
     const stopRedelivery = startApprovalSignalRedelivery(() => approvals.redeliverPendingDecisions(), logger, {
       summarize: () => approvals.getSignalDeliverySummary(),
       reconcile: () => reconciliation.reconcileOrphanedExecutions(),
+      cleanupApprovals: () => approvals.cancelPendingForTerminalExecutions(),
     });
     try {
       await worker.run();

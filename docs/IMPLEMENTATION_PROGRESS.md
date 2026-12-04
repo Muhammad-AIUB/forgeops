@@ -47,6 +47,8 @@ All rows were re-run on 2026-11-30 after the approval decision atomicity change 
 | L4.4 (2026-12-01) | `apps/api` unit + integration: 368 / 368 passed (26 files). Of these, 25 are new: 22 reconciliation integration tests on real PostgreSQL (run 3× in a row, all passing), 2 real-Temporal lifecycle tests plus a `cancelled` assertion, and 1 worker-tick unit test. Contracts 20 / 20, worker-runtime 25 / 25, web 60 / 60. `npm run lint`, `npm run typecheck` and `typecheck:e2e` exit 0 |
 | Full-stack smoke and Playwright, after L4.3 + L4.4 (dev stack, migration 0004 applied, API and worker restarted) | smoke 35 / 35 passed; Playwright 13 / 13 passed (`--forbid-only`, Chromium) |
 | L4.4 on the dev database (with the owner's approval) | Two executions had been WAITING_FOR_APPROVAL since 2026-11-29 and their workflows were not found in Temporal. The first worker scan reported them `not_found_unconfirmed`; the scan after the 5-min recheck marked both FAILED (`ORCHESTRATION_WORKFLOW_UNAVAILABLE`), with 2 × lost / failed / reconciled audit events. Their approval requests stayed PENDING, and their signals stayed undelivered. 0 active executions remain |
+| L4.5 (2026-12-01) | `apps/api` unit + integration: 380 / 380 passed (27 files). New tests:<br>• 8 approval-lifecycle / RBAC integration tests on real PostgreSQL. The reconciliation file passed 30 / 30, three runs in a row.<br>• 1 approvals integration test (the existing rollback test was reworked; see above).<br>• 2 controller-permission unit tests and 1 worker-tick unit test.<br>Contracts 21 / 21 (+1), worker-runtime 25 / 25, web 60 / 60. Lint, typecheck and `typecheck:e2e` exit 0 |
+| Smoke and Playwright after L4.5 (dev stack, API and worker restarted, no migration) | smoke 35 / 35; Playwright 13 / 13. The worker's first sweep cancelled the 2 PENDING approvals of the executions reconciled under L4.4 (`EXECUTION_TERMINAL`, 2 audit events). No PENDING approval of a terminal execution remains |
 | Builds | all workspaces build; web bundle warning (640 kB single chunk) |
 | Migration tests | fresh database (idempotent, columns match the module schemas, revision ≥ 1 enforced), upgrade of a pre-0002 database holding drafts and published versions (all get revision 1), and (L4) upgrade of a pre-0003 database holding approvals in every status (earlier decisions marked delivered, decider check enforced) |
 
@@ -187,11 +189,37 @@ Files: `execution-reconciliation.service.ts` (new), `execution-control.service.t
   - at most 20 per run;
   - each execution at most every 5 min, per process.
 
-  Owners can also call `POST /executions/:id/reconcile` (permission `execution:reconcile`).
+  Owners can also call `POST /executions/:id/reconcile`. That endpoint required `execution:cancel` at L4.4; L4.5 replaced it with `execution:reconcile`.
 - **Approvals.** Reconciliation never touches approval rows:
-  - APPROVED and REJECTED decisions are kept, and a PENDING request stays PENDING.
+  - APPROVED and REJECTED decisions are kept. At L4.4 a PENDING request stayed PENDING; since L4.5, Approvals cancels it.
   - The signal is not marked delivered by reconciliation. The next delivery attempt records it as "not needed", through the existing L4 path.
 - **Docs.** `docs/adr/023-orchestration-reconciliation.md` (Proposed), `FAILURE_HANDLING.md` §8–9, `API_DESIGN.md` §5, `EXECUTION_STATE_MACHINE.md` §3.
+
+## Approval lifecycle cleanup and reconcile permission (L4.5, 2026-12-01)
+
+**Problems.**
+- After L4.4 reconciled an execution to FAILED, its still-PENDING approval stayed "pending" until it expired, although it could no longer be decided.
+- The reconcile endpoint borrowed `execution:cancel`.
+
+**What changed** (no migration, no new approval status, no UI change):
+- **Status.** The existing `CANCELLED` approval status is reused. It means "no longer actionable before a decision". The web app already shows it, and it disables Approve and Reject (`canDecide: false`).
+- **Write.** `ApprovalsService.cancelPendingForTerminalExecution` makes one conditional `UPDATE` (`execution_id = ? AND status = 'PENDING'`). It only runs when Execution reports a terminal status.
+  - The reason is "The execution ended (<status>) before a decision was made.".
+  - The audit event is `approval.cancelled` with `reasonCode: EXECUTION_TERMINAL`, `previousStatus`, `newStatus` and `executionStatus`, in the same transaction.
+  - APPROVED, REJECTED and EXPIRED requests and other executions' requests are never touched.
+  - A repeat is a no-op and writes no second event.
+  - The cancel path now tags its event with `reasonCode: EXECUTION_CANCELLED`.
+- **Module boundary.** Execution announces terminal transitions through `ExecutionService.onTerminal`, after the commit of complete, fail, reconcile-fail, time out and cancel, and provides `getStatuses`. Approvals does the write. There is no cross-module transaction: Execution must not call Approvals, and the lock order would invert.
+- **Durable retry.** `cancelPendingForTerminalExecutions` runs on the Control Plane Worker tick. It finds PENDING requests whose execution is terminal. A failed cleanup rolls back completely (status and audit together) and never touches the execution.
+- **Concurrency.** Decision, expiry and cleanup all serialise on the approval row lock and re-check PENDING, so exactly one wins.
+  - A decision after the execution ended → 409 `EXECUTION_NOT_WAITING_FOR_APPROVAL`, or `APPROVAL_ALREADY_DECIDED` (`details.status: CANCELLED`).
+- **RBAC.** New permission `execution:reconcile`, held by Owners only. `POST /executions/:id/reconcile` requires it; `execution:cancel` is unchanged.
+- **Docs.** ADR-023 (still Proposed), `API_DESIGN.md`, `FAILURE_HANDLING.md` §9, `SECURITY_DESIGN.md` §3, `IMPLEMENTATION_PLAN.md` permission table.
+
+**Existing test changed.** "rolls the decision back when the execution is no longer waiting" used to make the execution FAILED, which now also cancels the request.
+- It now moves the execution on without ending it (`resumeAfterApproval`), so the 409 rollback is still covered with the request PENDING.
+- A new test covers the terminal case: the request becomes CANCELLED, and a decision gets 409 `APPROVAL_ALREADY_DECIDED`.
+- The L4.4 assertion "PENDING stays PENDING" now expects CANCELLED.
 
 ## Known issues and technical debt
 
@@ -207,7 +235,7 @@ Files: `execution-reconciliation.service.ts` (new), `execution-control.service.t
 - Approval signal redelivery runs only inside the Control Plane Worker process. If that process is down, signals wait (the approval timer's record check still applies the decision, at the latest when the approval times out). Since L4.3 the backlog is visible (`approval-signal-delivery` health component, `GET /approvals/signal-deliveries`, worker summary logs), but nothing pushes an alert.
 - An execution whose Temporal workflow is gone, for example after the in-memory dev server restarted:
   - It is ended as FAILED (`ORCHESTRATION_WORKFLOW_UNAVAILABLE`) by orchestration reconciliation (L4.4; ADR-023 is still Proposed).
-  - An undelivered decision for it is then recorded as "not needed".
+  - Its still-PENDING approval becomes CANCELLED (L4.5), and an undelivered decision for it is then recorded as "not needed".
   - Detection needs the Control Plane Worker, or an Owner with `execution:reconcile`. It takes up to about 5 min for a terminated workflow and about 10 min for one that is not found.
   - A completed or unknown workflow is only reported, never auto-failed.
   - With fewer than 3 active executions the misconfiguration breaker cannot trigger (`docs/FAILURE_HANDLING.md` §9).

@@ -23,6 +23,8 @@ export interface RedeliveryLoopOptions {
    * exists. It throttles itself per execution; a failing run is logged and retried on the next tick.
    */
   reconcile?: () => Promise<ReconciliationRunResult>;
+  /** L4.5: cancels PENDING approvals whose execution has ended (durable retry of the post-commit listener). */
+  cleanupApprovals?: () => Promise<number>;
 }
 
 /**
@@ -47,6 +49,7 @@ export function startApprovalSignalRedelivery(
     summarize,
     summaryRepeatMs = APPROVAL_SIGNAL_SUMMARY_REPEAT_MS,
     reconcile,
+    cleanupApprovals,
   } = typeof options === 'number' ? { intervalMs: options } : options;
   let running = false;
   let lastAttention = 0;
@@ -102,6 +105,16 @@ export function startApprovalSignalRedelivery(
     }
   };
 
+  const cleanupOnce = async (): Promise<void> => {
+    if (!cleanupApprovals) return;
+    try {
+      const n = await cleanupApprovals();
+      if (n > 0) logger.log({ event: 'approval.terminal_cleanup', cancelled: n }, `${n} pending approval(s) of ended executions cancelled`);
+    } catch {
+      logger.warn({ event: 'approval.terminal_cleanup_failed' }, 'Pending-approval cleanup failed; retrying on the next tick');
+    }
+  };
+
   const tick = async (): Promise<void> => {
     if (running) return;
     running = true;
@@ -118,6 +131,7 @@ export function startApprovalSignalRedelivery(
       try {
         await report();
         await reconcileOnce();
+        await cleanupOnce();
       } finally {
         running = false;
       }

@@ -3,6 +3,7 @@ import { and, asc, count, desc, eq, gt, inArray, isNull, lte, ne, or, sql, type 
 import type { z } from 'zod';
 import {
   findActivity,
+  isTerminalExecutionStatus,
   hasPermission,
   type ApprovalDto,
   type ApprovalStatus,
@@ -205,6 +206,8 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
   onModuleInit(): void {
     // Approvals → Execution only: Execution tells registered listeners about cancellations.
     this.executions.onCancellation((executionId) => this.cancelPendingForExecution(executionId));
+    // L4.5: a request can no longer be decided once its execution has ended (fast path; the sweep retries).
+    this.executions.onTerminal((executionId) => this.cancelPendingForTerminalExecution(executionId).then(() => undefined));
   }
 
   /**
@@ -354,11 +357,88 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         .returning({ id: approvalRequests.id, stepId: approvalRequests.stepId });
       for (const row of rows) {
         await this.audit.record(
-          { actor: null, action: 'approval.cancelled', targetType: 'approval', targetId: row.id, metadata: { executionId, stepId: row.stepId } },
+          {
+            actor: null,
+            action: 'approval.cancelled',
+            targetType: 'approval',
+            targetId: row.id,
+            metadata: { executionId, stepId: row.stepId, previousStatus: 'PENDING', newStatus: 'CANCELLED', reasonCode: 'EXECUTION_CANCELLED' },
+          },
           tx,
         );
       }
     });
+  }
+
+  /**
+   * L4.5: marks the still-PENDING requests of an execution that has already ended CANCELLED, so a request that
+   * can no longer be decided is not shown as pending. Approvals owns this write; Execution only says the
+   * execution is terminal (its public interface). Only PENDING rows of this execution change, by one
+   * conditional UPDATE: APPROVED / REJECTED / EXPIRED rows and other executions' rows are never touched, and a
+   * repeat is a no-op (no second audit event). Concurrency: the UPDATE waits on the row lock of an in-flight
+   * decision or expiry and then re-checks `status = 'PENDING'`, so exactly one of them takes effect; a decision
+   * that comes later fails its execution check (409) or sees CANCELLED (409 APPROVAL_ALREADY_DECIDED).
+   * Called after the execution's terminal commit and by the periodic sweep, which retries any miss.
+   */
+  async cancelPendingForTerminalExecution(executionId: string): Promise<number> {
+    const executionStatus = await this.executions.getStatus(executionId);
+    if (executionStatus === null || !isTerminalExecutionStatus(executionStatus)) return 0;
+    const reason = `The execution ended (${executionStatus}) before a decision was made.`;
+    const cancelled = await this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(approvalRequests)
+        .set({ status: 'CANCELLED', decidedAt: new Date(), reason })
+        .where(and(eq(approvalRequests.executionId, executionId), eq(approvalRequests.status, 'PENDING')))
+        .returning({ id: approvalRequests.id, stepId: approvalRequests.stepId });
+      for (const row of rows) {
+        await this.audit.record(
+          {
+            actor: null,
+            action: 'approval.cancelled',
+            targetType: 'approval',
+            targetId: row.id,
+            metadata: {
+              executionId,
+              stepId: row.stepId,
+              previousStatus: 'PENDING',
+              newStatus: 'CANCELLED',
+              reasonCode: 'EXECUTION_TERMINAL',
+              executionStatus,
+            },
+          },
+          tx,
+        );
+      }
+      return rows;
+    });
+    for (const row of cancelled) {
+      this.logger.log(
+        { event: 'approval.invalidated', approvalId: row.id, executionId, stepId: row.stepId, reasonCode: 'EXECUTION_TERMINAL', executionStatus },
+        'Pending approval cancelled: its execution has ended',
+      );
+    }
+    return cancelled.length;
+  }
+
+  /**
+   * Durable retry of `cancelPendingForTerminalExecution` (L4.5), run on the Control Plane Worker tick. The work
+   * is derived from committed state (a PENDING request whose execution is terminal), so a cleanup that failed
+   * after the execution's commit, or never ran because the process stopped, is found and done here.
+   */
+  async cancelPendingForTerminalExecutions(options: { scanLimit?: number } = {}): Promise<number> {
+    const pending = await this.db
+      .selectDistinct({ executionId: approvalRequests.executionId })
+      .from(approvalRequests)
+      .where(eq(approvalRequests.status, 'PENDING'))
+      .limit(options.scanLimit ?? 200);
+    if (pending.length === 0) return 0;
+    const statuses = await this.executions.getStatuses(pending.map((p) => p.executionId));
+    let total = 0;
+    for (const { executionId } of pending) {
+      const status = statuses.get(executionId);
+      if (status && isTerminalExecutionStatus(status)) total += await this.cancelPendingForTerminalExecution(executionId);
+    }
+    return total;
   }
 
   /**

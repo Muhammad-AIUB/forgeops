@@ -337,12 +337,24 @@ describe('Approvals', () => {
     });
 
     it('rolls the decision back when the execution is no longer waiting (409)', async () => {
-      await control.failExecution(executionId, { category: 'INFRASTRUCTURE', reason: 'worker lost' });
+      // The execution moved on without ending (still active), so the request itself is still PENDING.
+      await control.resumeAfterApproval(executionId, 'deploy');
       const res = await post(approver, `/approvals/${approvalId}/approve`).send({});
       expect(res.status).toBe(409);
       expect(res.body.code).toBe('EXECUTION_NOT_WAITING_FOR_APPROVAL');
       const { rows } = await ctx.pool.query('select status from approval_requests where id = $1', [approvalId]);
       expect(rows[0].status).toBe('PENDING');
+      const { rows: notes } = await ctx.pool.query(`select count(*)::int as n from notifications where kind = 'approval.approved'`);
+      expect(notes[0].n).toBe(0);
+    });
+
+    it('once the execution has ended, its pending request is CANCELLED and cannot be decided (L4.5)', async () => {
+      await control.failExecution(executionId, { category: 'INFRASTRUCTURE', reason: 'worker lost' });
+      const { rows } = await ctx.pool.query('select status, decided_by, reason from approval_requests where id = $1', [approvalId]);
+      expect(rows[0]).toEqual({ status: 'CANCELLED', decided_by: null, reason: 'The execution ended (FAILED) before a decision was made.' });
+      const res = await post(approver, `/approvals/${approvalId}/approve`).send({});
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'APPROVAL_ALREADY_DECIDED', details: { status: 'CANCELLED' } });
       const { rows: notes } = await ctx.pool.query(`select count(*)::int as n from notifications where kind = 'approval.approved'`);
       expect(notes[0].n).toBe(0);
     });

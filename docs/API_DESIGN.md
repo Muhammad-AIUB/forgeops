@@ -237,6 +237,20 @@ Errors:
 - 403 `SELF_APPROVAL_FORBIDDEN` (audited as a security event), 403
   `FORBIDDEN`, 404 `APPROVAL_NOT_FOUND`.
 
+Undecidable requests (L4.5): a request that is still PENDING when its
+execution ends becomes `CANCELLED`.
+- **Reason.** The cancel path keeps "The execution was cancelled." Any other
+  terminal state gives "The execution ended (<status>) before a decision was
+  made."
+- **Not a decision.** It is not a rejection and records no decider.
+- **Reads and lists.** The request stays readable (`GET /approvals/:id`) and
+  listable (`?status=CANCELLED`). It never appears under `?status=PENDING`,
+  and has `canDecide: false`.
+- **Deciding it.** Approve or reject answers 409 `APPROVAL_ALREADY_DECIDED`
+  with `details.status: "CANCELLED"`.
+- **Never changed.** APPROVED, REJECTED and EXPIRED requests are never
+  changed.
+
 ### Approval signal delivery (L4.3)
 
 Operator visibility and recovery for committed decisions whose Temporal
