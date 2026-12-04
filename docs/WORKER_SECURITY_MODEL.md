@@ -65,6 +65,15 @@ The protocol details are a recommended design and are not yet approved.
 
 The MVP will start with registered activities.
 
+Implemented (2026-12-04, `docs/security/ADR-021-SECURITY-ASSESSMENT.md`, ADR-025 Proposed):
+
+- minimal environment: the launcher passes only Worker Runtime settings; the runtime refuses to start with control-plane credentials and scrubs its environment;
+- Node.js permission model: reads only of its code, its runtime dependency closure and key files; no writes, child processes, worker threads, add-ons, WASI or inspector (required in production). The permission model follows symbolic links and junctions, so the repository `node_modules` (which links to the other workspaces) is never allowed as a whole, and the launch is refused if an allowed directory links outside the allowlist (re-review 2026-12-05);
+- restart fence and in-memory replay cache; key rotation with one previous key;
+- single-instance lock per host (loopback port 4101); other hosts or containers are not detected.
+
+Not implemented (infrastructure): dedicated OS user or container, network egress filtering, CPU/memory limits, per-job sandbox. The permission model is a guard rail, not a security sandbox.
+
 Untrusted build and test workloads must use an isolated execution environment before being enabled.
 
 ## 6. Future Improvements
@@ -74,4 +83,4 @@ Untrusted build and test workloads must use an isolated execution environment be
 - Network access restrictions.
 - Secret injection and rotation.
 - Stronger execution isolation.
-- Dispatch key management (generation, storage, rotation, revocation) — open in ADR-021.
+- Dispatch key storage in a secret manager and automated rotation (manual rotation with a previous key is implemented; ADR-025 Proposed).

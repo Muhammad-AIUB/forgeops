@@ -64,7 +64,15 @@ Approval requirements and outcomes:
 - Password changes should invalidate existing sessions.
 - Session identifiers must be unpredictable.
 
-## 7. Future Improvements
+## 7. Execution Trust Boundary (ADR-021)
+
+- Jobs and results are signed with Ed25519 in both directions; the untrusted Worker Runtime holds only the Control Plane **public** key.
+- Replay: one-time `jobId`s, 60 s validity, in-memory cache plus a restart fence (ADR-025 Proposed). Per process only: one Worker Runtime instance (host-local lock; replicas on other hosts are not detected).
+- The Worker Runtime receives no database, Temporal or API credential, runs under the Node.js permission model, and refuses to start otherwise in production.
+- Results reach the control plane only in the response to its own request; there is no result endpoint. The Execution module is the only state writer.
+- Full threat model, findings and the production checklist: `docs/security/ADR-021-SECURITY-ASSESSMENT.md`.
+
+## 8. Future Improvements
 
 - OAuth authentication.
 - Organization-level permissions.

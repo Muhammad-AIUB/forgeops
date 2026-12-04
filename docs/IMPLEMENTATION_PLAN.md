@@ -137,7 +137,9 @@ Defined once in `packages/contracts` and implemented in `apps/worker-runtime`. N
 |---|---|
 | Job and result authentication (ADR-021 §4.2) | Ed25519-signed job envelopes (Control Plane key) and Ed25519-signed result envelopes (Worker Runtime key), as ADR-021 recommends. Keys generated locally by `npm run keys:generate` into a git-ignored folder. |
 | Job validity window | 60 s |
-| Replay cache | In memory in the Worker Runtime |
+| Replay cache | In memory in the Worker Runtime, plus a restart fence (2026-12-04, ADR-025 Proposed); one runtime instance only |
+| Key rotation | One previous public key per direction (2026-12-04, ADR-025 Proposed) |
+| Worker Runtime process restrictions | Minimal environment + Node.js permission model via `npm run start` (2026-12-04, ADR-025 Proposed); OS/container isolation not solved |
 | Payload limits | 256 KB job input, 256 KB result output |
 | Registry location and sync | `packages/contracts`, versioned with the code; both processes build from the same commit |
 | Approval timeout (ADR-007) | 24 h (configurable) |

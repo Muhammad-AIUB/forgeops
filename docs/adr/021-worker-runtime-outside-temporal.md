@@ -214,3 +214,12 @@ Not updated, and now partly outdated in their worker descriptions:
 - `docs/VERCEL_FIRST_ARCHITECTURE_EVALUATION.md`: historical evaluation; its Option A diagram shows the Worker Runtime polling Temporal.
 - `README.md` "Proposed architecture" and "MVP modules": they describe Worker results returning "through a Control Plane Task Queue" from the Worker Runtime.
 - `DEPLOYMENT_ARCHITECTURE.md`.
+
+## Implementation Status Note (added 2026-12-04)
+
+This note records the state of the code; it does not change the decision above.
+
+- The header line "Tested: No. Nothing in this ADR has been implemented or tested" is historical. The boundary and the §4 protocol are implemented (Ed25519 in both directions, synchronous request/response, correlation and job hash, §4.5 result validation) and covered by unit, PostgreSQL and Temporal integration tests.
+- Security assessment: `docs/security/ADR-021-SECURITY-ASSESSMENT.md`.
+- Proposed follow-up decisions (restart fence, key rotation, restricted launch, fail-closed production configuration): ADR-025 (Proposed).
+- The Limitations bullet "the replay cache is in memory; after a restart replay protection relies only on job expiry" no longer describes the code once ADR-025's restart fence is in place; the cache is still in memory and per process.

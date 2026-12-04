@@ -38,6 +38,21 @@ should help recover execution.
 - Forged, malformed or schema-invalid result:
   permanent (non-retryable). The result is not
   recorded and an audit security event is created.
+- Job refused with `JOB_PREDATES_RUNTIME` (503)
+  right after a Worker Runtime restart (restart
+  fence, ADR-025 Proposed): transient; retried with
+  a new job ID. `JOB_REPLAYED` and `BUSY` are also
+  transient.
+- Worker Runtime refuses to start (credentials in its
+  environment, missing production keys, no process
+  restrictions in production, one key pair for both
+  directions): a configuration error, not retried.
+  The Control Plane Worker likewise stops before
+  polling Temporal when its dispatch keys are missing
+  or invalid.
+- Delivery semantics: at-least-once execution of a
+  logical attempt, exactly-once recording of its
+  result (`docs/security/ADR-021-SECURITY-ASSESSMENT.md`).
 
 ## 2. Retry Strategy
 
