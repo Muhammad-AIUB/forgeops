@@ -1,6 +1,6 @@
 # ADR-025: Dispatch Hardening — Restart Fence, Key Rotation and Restricted Worker Runtime Launch
 
-- **Status:** Proposed (implemented on branch `chore/production-deployment-readiness`, uncommitted at the time of writing; requires owner approval before `Accepted`)
+- **Status:** Proposed; requires owner approval before `Accepted`. Implementation committed locally on branch `chore/production-deployment-readiness` as `86b93d3` (code) and `446686f` (documentation); not pushed; CI has not run on these commits. (This ADR was first written before those commits, against the uncommitted working tree.) The post-commit review fixes (addendum below) are committed locally in the two commits that follow `446686f` (code, then documentation); not pushed.
 - **Date recorded:** 2026-12-04
 - **Scope:** MVP; answers part of ADR-021 open points 1, 2 and 5
 - **Amends:** nothing. ADR-021's decision text is unchanged.
@@ -19,7 +19,7 @@ The fixes for these change protocol behaviour (a new rejection code) and operati
 
 ## Decision (proposed)
 
-1. **Restart fence instead of a persistent replay store.** The Worker Runtime refuses every job whose `issuedAt` is at or before its own start time plus the clock-skew tolerance (`503 JOB_PREDATES_RUNTIME`, transient for the Control Plane Worker, which retries with a new `jobId`). It starts listening only after twice the tolerance, so a job issued after the runtime is reachable is not fenced while the two clocks are within the tolerance (at exactly 5 s of skew the boundary job is fenced; a fenced job is retried with a new `jobId`). Together with the in-memory cache this gives replay protection across restarts without any storage the untrusted runtime would need to write to.
+1. **Restart fence instead of a persistent replay store.** The Worker Runtime refuses every job whose `issuedAt` is at or before its own start time plus the clock-skew tolerance (`503 JOB_PREDATES_RUNTIME`, transient for the Control Plane Worker, which retries with a new `jobId` within a bounded try limit — see the post-commit review addendum). It starts listening only after twice the tolerance, so a job issued after the runtime is reachable is not fenced while the two clocks are within the tolerance (at exactly 5 s of skew the boundary job is fenced; a fenced job is retried with a new `jobId`). Together with the in-memory cache this gives replay protection across restarts without any storage the untrusted runtime would need to write to.
 2. **One previous key per direction for rotation.** `CONTROL_PLANE_PREVIOUS_PUBLIC_KEY_PATH` (Worker Runtime) and `WORKER_RUNTIME_PREVIOUS_PUBLIC_KEY_PATH` (Control Plane Worker) are optional. Removing the setting revokes the old key. Keys are identified in logs by a non-secret id (SHA-256 of the SPKI public key, 16 hex). No key id travels in the envelope; the verifier tries at most two trusted keys.
 3. **Restricted launch.** `npm run start -w @forgeops/worker-runtime` starts the runtime with a minimal environment (five runtime settings plus OS variables) and under the Node.js permission model (reads limited to its code, dependencies and key files; no writes, child processes, workers, add-ons or WASI). In production the runtime refuses to start without those restrictions, and in every mode it refuses to start if a control-plane credential is in its environment.
 4. **Fail-closed production configuration.** Neither process falls back to `.secrets/` paths in production; the Control Plane Worker validates its keys before polling Temporal; one key pair for both directions is refused; a non-loopback Worker Runtime URL must be `https` in production.
@@ -34,7 +34,7 @@ The fixes for these change protocol behaviour (a new rejection code) and operati
 
 ## Consequences
 
-- A Worker Runtime restart adds about 10 s before it accepts jobs; dispatches during that time fail as transient and are retried by Temporal.
+- A Worker Runtime restart adds about 10 s before it accepts jobs. Dispatches during that time fail as "not ready" (the job did not run) and are retried by Temporal for about 60 s (6 tries with the current Registry); a restart longer than that fails those steps with `INFRASTRUCTURE` and the executions must be started again. *(Corrected by the post-commit review: as first committed, these retries shared the Registry's 2–3 tries with every other failure and could run out in about 6 s, before the runtime listened again.)*
 - Correctness of expiry and the fence depends on clocks within 5 s (NTP required in production).
 - Only one Worker Runtime instance per audience is supported.
 - The Node.js permission model is a guard rail, not a sandbox: it does not stop malicious native code or network access.
@@ -44,9 +44,19 @@ The fixes for these change protocol behaviour (a new rejection code) and operati
 An independent re-review (`docs/security/ADR-021-SECURITY-ASSESSMENT.md` §11) found and fixed, within this proposal:
 
 - **Decision 3, read allowlist.** The Node.js permission model follows symbolic links and junctions. The allowlist included the repository `node_modules`, where npm workspaces link to `apps/api` and `apps/web`, so the restricted runtime could read `apps/api/.env` (confirmed on a real process). The allowlist is now the runtime's dependency closure only, and a launch is refused if an allowed directory links outside it. The start-up restriction check also requires `fs.read` to be restricted. (It also lists `inspector`, but on Node.js 24 `process.permission.has('inspector')` is `false` in every case, so that entry proves nothing; the inspector is denied by the permission model itself — `inspector.open()` fails with `ERR_ACCESS_DENIED` — final review 2026-12-05.) The check cannot detect extra path-scoped grants (`--allow-fs-read=<dir>`, `--allow-fs-write=<dir>`) added by a launch that bypasses `npm run start`; only the launcher's plan defines the allowlist.
-- **Single instance (Consequence 3).** The runtime now takes a host-local instance lock (loopback TCP port 4101) before anything else and refuses to start if it is held. The kernel releases it on exit or crash. It covers one host or container only; other replicas are not detected, so the deployment must still run exactly one replica.
+- **Single instance (Consequence 3).** The runtime now takes a host-local instance lock (loopback TCP port 4101) and refuses to start if it is held. It takes the lock after loading its configuration, removing unneeded environment variables and checking its process restrictions, and before the restart-fence listen delay and the HTTP server *(wording corrected by the post-commit review; the first version said "before anything else")*. The kernel releases it on exit or crash. It covers one host or container only; other replicas are not detected, so the deployment must still run exactly one replica.
 
 The owner's decision points and the production isolation options are summarised in the assessment §12.
+
+## Post-commit review addendum (2026-12-05, still Proposed)
+
+A review of `86b93d3` / `446686f` (assessment §13) found and fixed:
+
+- **C-1, restart retries (Decision 1).** Every dispatch failure shared the Registry's `maximumAttempts` (3, or 2) with a 2 s / 4 s backoff, so a step dispatched while the runtime restarted could fail permanently in about 6 s. Now the dispatch activity classifies each failed try: **not ready** (no connection, `503 JOB_PREDATES_RUNTIME`, `503 BUSY` — the job did not run), **may have run** (timeout, broken connection, 5xx, ...) or **permanent** (rejected job: bad signature, expired, ...). The plan gives Temporal enough tries for the Registry backoff to cover 60 s (6 tries today, at most 10); only "not ready" tries may go beyond the Registry's `maximumAttempts`. Permanent failures are still never retried; "may have run" failures keep their old limit. Retries stay in Temporal (visible in history, cancellable during the wait); the HTTP client still never retries. The fence is unchanged: a fenced job is never executed. Plans recorded before this change keep their old limits. No workflow code changed, so no Temporal versioning is needed.
+- **C-2, configuration errors.** A malformed `WORKER_RUNTIME_URL` made `new URL()` throw inside a Zod 4 refinement; in the Control Plane Worker, where `loadConfig()` ran outside the error handler, the uncaught TypeError could print the whole value (its `input` property). Validation now never throws and names only the setting; `WORKER_RUNTIME_URL` also refuses a query or fragment (the client drops them silently); the Control Plane Worker loads its configuration inside its sanitised error handler. The Worker Runtime has no URL setting and was not affected.
+- **C-3, wording.** The instance lock is taken after configuration, environment clean-up and the restriction check (see above); the code was right, the description was not.
+
+Residual (documented in `docs/FAILURE_HANDLING.md` §2.1): a try that Temporal itself times out (Control Plane Worker crash, heartbeat timeout) is retried up to the plan's try limit, because the activity cannot see why the previous try ended; in that rare case a step can run up to 6 times instead of 3 (at-least-once, as before).
 
 ## Related decisions
 

@@ -43,7 +43,7 @@ The protocol details are a recommended design and are not yet approved.
   - A forged or malformed result is not recorded.
   - It fails the attempt as non-retryable and creates an audit security event.
 - **Duplicates:** duplicate results for the same `executionId + stepId + attempt` are deduplicated by Execution. Conflicting duplicates are audited.
-- **Failures:** an unreachable or timed-out Worker Runtime is a transient failure, retried by Temporal with a new `jobId`.
+- **Failures:** an unreachable or timed-out Worker Runtime is a transient failure, retried by Temporal with a new `jobId` within a bounded try limit. A try where the job certainly did not run (no connection, restart fence, busy) may use up to 6 tries (about 60 s); a try that may have run the activity is retried only within the Registry's `maximumAttempts`; a rejected job (bad signature, expired, ...) is never retried (`FAILURE_HANDLING.md` §1, §2.1).
 
 ## 3. Approval Policy
 

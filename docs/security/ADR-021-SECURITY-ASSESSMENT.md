@@ -1,7 +1,7 @@
 # ADR-021 Security Assessment — Execution Trust Boundary
 
 - **Date:** 2026-12-04
-- **Branch / base commit:** `chore/production-deployment-readiness` at `4f615d0` (uncommitted changes)
+- **Branch / base commit:** `chore/production-deployment-readiness`. Assessed on `4f615d0` plus the then-uncommitted working tree; those changes were later committed locally as `86b93d3` (code) and `446686f` (documentation). Not pushed; CI has not run on these commits. The post-commit review fixes (§13) are committed locally in the two commits that follow `446686f`; not pushed.
 - **Runtime:** Node.js 24.23.0 (ADR-024)
 - **Status:** Assessment of the current implementation, independently re-reviewed on 2026-12-05 (§11, §12). ForgeOps is **not** production-ready; see §10.
 - **Related:** ADR-021, ADR-025 (Proposed, written with this assessment), `docs/WORKER_SECURITY_MODEL.md`, `docs/FAILURE_HANDLING.md`
@@ -142,7 +142,7 @@ No per-job temporary workspace was added: no activity uses the filesystem, and a
 |---|---|---|---|
 | Unbounded execution | Registry timeout + HTTP timeout + Temporal start-to-close + heartbeat | — | Low |
 | Queue exhaustion / concurrency | 32 jobs, 503 `BUSY` (retryable) | No global rate limit per execution | Low |
-| Excessive retries | Registry `maximumAttempts` (≤ 3) per step | — | Low |
+| Excessive retries | Registry `maximumAttempts` (≤ 3) bounds tries that may run the activity; "not ready" tries (job not run) up to 6, at most 10 (§13, C-1); rejected jobs never retried | A Temporal-detected timeout (Control Plane Worker crash) is retried up to the plan's try limit | Low |
 | Malformed requests | Every check returns a stable code; handler errors caught; process does not crash (tests) | — | Low |
 | Slow-body connection hold | **F-08 (fixed)**: 10 s body deadline → 408, `maxConnections` 64 | — | Low |
 | Worker crash loops | — | Process supervision belongs to the host (R-06) | Medium (Infra) |
@@ -187,6 +187,9 @@ Code changes per finding:
 | `apps/api/src/orchestration/dispatch/dispatch.test.ts` (existing + 1 case) | §4.5 verification order; transient vs permanent rejections incl. `JOB_PREDATES_RUNTIME` |
 | `apps/api/test/execution/execution-control.int.test.ts` (existing, real PostgreSQL) | Identical / conflicting duplicate results; concurrent delivery exactly once; stale attempts; result during CANCELLING |
 | `apps/api/test/orchestration/interpreter.int.test.ts` (existing, real PostgreSQL + Temporal) | End-to-end dispatch, retries, cancellation |
+| `apps/api/test/orchestration/dispatch-restart.int.test.ts` (post-commit review, real Temporal retry policy) | C-1: real dispatch activity across a Worker Runtime restart (refused, fenced, then success; recorded once); old plans unchanged; exhaustion; key mismatch not retried; cancellation during the retry wait |
+| `apps/api/src/orchestration/dispatch/dispatch.test.ts`, `worker-runtime.client.test.ts`, `control-plane.activities.test.ts` (post-commit review) | C-1: failure classification on real sockets, try limits, log try numbers, permanent rejections never retried, plan arithmetic |
+| `apps/api/src/common/config/worker-runtime-url.test.ts` (post-commit review) | C-2: malformed / credential / query / fragment / scheme URLs refused without echoing any part; production https rule; Control Plane Worker start-up output |
 
 ## 6. Remaining risks
 
@@ -254,7 +257,7 @@ Every finding was re-checked against the code and, where possible, against a **r
 |---|---|---|---|---|---|
 | F-04a | **High** | The restricted runtime could read `apps/api/.env` (with `DATABASE_URL`), the API and web sources: the read allowlist contained the repository `node_modules`, npm workspaces link `@forgeops/api` and `@forgeops/web` there, and the Node.js permission model follows links (documented Node.js limitation). | Real process under the old launch plan read `node_modules/@forgeops/api/.env` (675 bytes, contains `DATABASE_URL`) while `apps/api/.env` directly was `ERR_ACCESS_DENIED`. | `launch-plan.mjs`: allow only the runtime dependency closure (`dependencies` of the app, then of each package, resolved like Node), plus the non-existent lookup candidates Node probes; refuse the launch if any allowed directory contains a link outside the allowlist. | `isolation.test.ts`: reads through workspace links and of the repository root are `ERR_ACCESS_DENIED`; the allowlist never contains the repository `node_modules`; a junction escaping the allowlist refuses the launch. |
 | F-04b | Medium | The start-up restriction check did not check `fs.read`, so `--permission --allow-fs-read=*` counted as "restricted"; `inspector` was not checked either. | `process.permission.has('fs.read')` is `true` with `--allow-fs-read=*`, `false` with path grants (probed on Node 24.23.0). | `sandbox.ts`: `fs.read` and `inspector` added to the scopes that must be denied. `net` is deliberately not checked: Node.js 24 returns `false` for it although the network is **not** restricted. Final review (2026-12-05): Node.js 24 returns `false` for every unknown scope and has no flag that grants `inspector`, so the `inspector` entry never fails; the inspector is denied by the permission model itself (`inspector.open()` → `ERR_ACCESS_DENIED`, probed on 24.23.0). Path-scoped grants (`--allow-fs-read=<dir>`, `--allow-fs-write=<dir>`) are not detected by the check. | `security.test.ts` (F-04 restriction check). |
-| R-03a | Medium | Nothing prevented a second Worker Runtime instance; on the same port it crashed with a raw stack trace after ~10 s, on another port it ran alongside the first and a captured job could run once in each. | Real processes: second instance on another port served `/healthz` 200 next to the first. | `instance-lock.ts`: host-local lock on loopback TCP port 4101 taken before anything else; held by the kernel (released on exit or crash, no stale file, no PID reuse, atomic bind). `main.ts`: listen errors end the process with the error code only. | `security.test.ts` (lock exclusive, released, race of 6 concurrent starts → exactly one). Real processes: second start refused in ~0.4 s on the same or another port; start after `SIGKILL` succeeds. |
+| R-03a | Medium | Nothing prevented a second Worker Runtime instance; on the same port it crashed with a raw stack trace after ~10 s, on another port it ran alongside the first and a captured job could run once in each. | Real processes: second instance on another port served `/healthz` 200 next to the first. | `instance-lock.ts`: host-local lock on loopback TCP port 4101, taken after configuration, environment clean-up and the restriction check and before the listen delay (wording corrected in §13, C-3); held by the kernel (released on exit or crash, no stale file, no PID reuse, atomic bind). `main.ts`: listen errors end the process with the error code only. | `security.test.ts` (lock exclusive, released, race of 6 concurrent starts → exactly one). Real processes: second start refused in ~0.4 s on the same or another port; start after `SIGKILL` succeeds. |
 | F-01b | Low | `canonicalJson` turned class instances (`Date`, `Map`) into `{}` while `JSON.stringify` sends something else, so a signer could sign a form other than the one it transmits (fails closed at the verifier, but hides bugs). | Code reading. | Non-plain objects throw `TypeError`. | `contracts.test.ts`. |
 | F-09b | Low | `WORKER_RUNTIME_URL` could carry userinfo; `NODE_TLS_REJECT_UNAUTHORIZED=0` would silently disable certificate checks for the https requirement. | Code reading. | URL with credentials refused in every mode; production refuses `NODE_TLS_REJECT_UNAUTHORIZED=0`. | `dispatch-security.test.ts`. |
 
@@ -290,7 +293,7 @@ Semantics: **activities execute at least once** (a lost response or a Control Pl
 | Playwright E2E (Chromium) | 13 passed, 0 skipped |
 | Real-process launcher scenarios (startup, missing/invalid config, forbidden credentials, file/child/worker access, second instance, crash + restart, replay after restart) | as described in §11.1–§11.2 |
 
-The local full stack used throwaway state (a disposable database container and a temporary configuration file, deleted afterwards). The Temporal CLI binary already present on the machine was used after its archive was matched against the SHA-256 digest of the official v1.10.1 release asset. CI has not run these changes: nothing was pushed. CI runs the same suites, and its full-stack job starts the runtime with `npm run start` (the restricted launcher).
+The local full stack used throwaway state (a disposable database container and a temporary configuration file, deleted afterwards). The Temporal CLI binary already present on the machine was used after its archive was matched against the SHA-256 digest of the official v1.10.1 release asset. At the time of this validation nothing was committed or pushed; the changes were later committed locally as `86b93d3` and `446686f`, which are still not pushed, so CI has not run them. CI runs the same suites, and its full-stack job starts the runtime with `npm run start` (the restricted launcher).
 
 ## 12. Owner decision brief for ADR-025 (Proposed)
 
@@ -331,8 +334,32 @@ Achievable locally (done): credential separation, minimal environment, permissio
 | Process isolation | FAIL | Same OS user as the control plane locally; permission model only | OS user / container (R-01) |
 | Network isolation | FAIL | None (Node.js 24 has no network permission) | Egress filtering (R-02) |
 | Resource limits | PARTIAL | Application limits tested | CPU/memory/pids limits (R-01) |
-| Secret redaction | PASS | Config/key/runtime errors without values (tests) | — |
+| Secret redaction | PASS | Config/key/runtime errors without values (tests); malformed `WORKER_RUNTIME_URL` no longer escapes as a raw TypeError (§13, C-2) | — |
 | Production configuration | PASS | Fail-closed on keys, credentials, plaintext remote runtime, TLS off, missing restrictions (tests, real process) | Set `NODE_ENV=production` |
 | Cancellation safety | PASS | Existing interpreter and Execution integration tests | — |
-| Restart recovery | PARTIAL | Runtime restart (real process), Control Plane Worker retry + dedup (tests) | Hosted supervision (R-06) |
+| Restart recovery | PARTIAL | Runtime restart (real process), Control Plane Worker retry + dedup (tests); dispatch survives a runtime restart of up to ~60 s (§13, C-1, real Temporal test) | Hosted supervision (R-06); longer outages fail steps, which need a new execution |
 | Audit integrity | PARTIAL | Application-level append-only audit, security events tested | Database-level immutability / external shipping |
+
+## 13. Post-commit review of `86b93d3` / `446686f` (2026-12-05)
+
+ADR-025 stays **Proposed**. The fixes below are committed locally in the two commits that follow `446686f` (code and tests, then documentation); not pushed, so CI has not run them.
+
+| Id | Severity | Finding | Fix | Tests |
+|---|---|---|---|---|
+| C-1 | Medium (availability) | Every dispatch failure shared the Registry's `maximumAttempts` (3; 2 for `release.simulated-deploy`) with a 2 s / 4 s backoff, so all tries could be used up in about 6 s. A restarted Worker Runtime is unreachable for about 12 s (start-up + 2 × skew listen delay), so a step dispatched during a restart could fail permanently. Documentation said such failures were "retried by Temporal". | `worker-runtime.client.ts`: connection-phase errors (`ECONNREFUSED`, `ENOTFOUND`, `EAI_AGAIN`, `EHOSTUNREACH`, `ENETUNREACH`, `UND_ERR_CONNECT_TIMEOUT`) are `not_connected`. `control-plane.activities.ts`: each failed try is **not ready** (no connection, `503 JOB_PREDATES_RUNTIME`, `503 BUSY`: the job did not run), **may have run** (timeout, broken connection, redirect, 5xx, 408, 429, `JOB_REPLAYED`) or **permanent** (any other rejection: bad signature, expired, not yet valid, envelope, protocol, registry version, not allowed). `dispatchPlanFor` gives Temporal enough tries for the Registry backoff to cover 60 s (6 tries today, at most 10); "may have run" failures and failed outcomes end the step at the Registry's `maximumAttempts`, as before; permanent failures are never retried; the try limit's final failure is non-retryable `INFRASTRUCTURE` with a clear reason. Each retried try logs Temporal's real try number to the step log and the worker log. Retries stay in Temporal; the HTTP client does not retry. No workflow code change (no Temporal versioning needed); plans recorded earlier keep their limits. | `dispatch-restart.int.test.ts` (real Temporal retry policy, real dispatch activity, real sockets and signatures): restart survived (refused, refused, fenced, success at try 4; recorded once); same restart with a pre-C-1 plan fails at try 3; runtime down → 6 tries, clear failure; key mismatch → 1 try, permanent; cancellation during a 30 s retry wait → cancelled at once, no second try. `dispatch.test.ts`, `worker-runtime.client.test.ts`, `control-plane.activities.test.ts`: classification on real sockets, limits, log lines, permanent codes, cancellation while logging. |
+| C-2 | Low (secret exposure) | `WORKER_RUNTIME_URL` refinements called `new URL()`; with Zod 4 they run even after `.url()` fails, so a malformed value threw a raw TypeError out of `loadConfig()`. The Control Plane Worker called `loadConfig()` outside its error handler, so Node.js could print the uncaught error including its `input` property (the whole URL, credentials and query included). The API, migration and seed entry points already caught it and printed only "Invalid URL". The Worker Runtime has no URL setting and was not affected. | `config.ts`: one non-throwing URL parser for every check; issues name the setting only; a query or fragment is refused (the client drops them silently); `safeParse` is wrapped so no raw error escapes. `start-control-plane-worker.ts`: configuration is loaded inside the sanitised handler, which prints the message only. Production https rule, userinfo refusal, redirect refusal and valid URLs unchanged. | `worker-runtime-url.test.ts`: empty, blank, malformed, bad port, bad schemes, userinfo, query, fragment, dev http, prod https and loopback, prod http refused; the error's message, stack and every property never contain `secret-password`, `private-token` or other test secrets; the Control Plane Worker start-up prints one sanitised line and exits 1. |
+| C-3 | Nit (documentation) | The lock was described as taken "before anything else". | Wording corrected (code comment, ADR-025, §11.1, runbook): configuration, environment clean-up and the restriction check come first; the lock is taken before the listen delay and the HTTP server. Order unchanged: nothing before the lock accepts work. | — |
+
+**Residual (C-1).** A try that Temporal itself times out (Control Plane Worker crash or lost Temporal connection, heartbeat timeout 30 s) is retried up to the plan's try limit, because the activity cannot see why the previous try ended. Such a try may have run the activity, so in that rare case a step can run up to 6 times instead of 3. Delivery stays at-least-once and recording exactly-once; exactly-once execution is not claimed.
+
+### 13.1 Validation (local, Node.js 24.23.0, 2026-12-05)
+
+| Check | Result |
+|---|---|
+| `npm run lint`, `npm run typecheck`, `npm run build` | exit 0 |
+| Contracts / Worker Runtime / Web unit tests | 26 / 79 / 60 passed |
+| API unit tests | 15 files, 178 passed |
+| API integration (Testcontainers PostgreSQL 16 + ephemeral Temporal dev server) | 17 files, 290 passed |
+| Full-stack smoke and Playwright E2E | **not run**: both read `apps/api/.env` (CI writes it; locally that would overwrite the owner's file) and write `e2e-` data to the local database. CI runs them on push. |
+
+Production readiness is unchanged by this review: see §10 and §12.1. ForgeOps is **not** production-ready.

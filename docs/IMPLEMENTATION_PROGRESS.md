@@ -239,6 +239,13 @@ Assessment: `docs/security/ADR-021-SECURITY-ASSESSMENT.md` (threat model, findin
 
 Independent re-review (2026-12-05, assessment §11–§12): fixed a High link escape in the restricted launch (workspace links in the repository `node_modules` let the runtime read `apps/api/.env`); the restriction check now requires `fs.read` and `inspector` to be denied; a host-local single-instance lock (loopback port 4101); `canonicalJson` refuses non-JSON objects; `WORKER_RUNTIME_URL` without credentials and no disabled TLS verification in production. Added real-PostgreSQL tests for conflicting concurrent results, late and cross-execution results and the unique index.
 
+Committed locally as `86b93d3` (code) and `446686f` (documentation); not pushed, CI not run on them.
+
+Post-commit review (2026-12-05, assessment §13; committed locally after `446686f`, not pushed):
+- C-1 restart retries: dispatch failures are classified as "not ready" (job not run: no connection, `JOB_PREDATES_RUNTIME`, `BUSY`), "may have run" or "permanent". The step plan gives Temporal 6 tries (backoff covers 60 s, at most 10); only "not ready" tries go beyond the Registry's `maximumAttempts`. Each retried try logs Temporal's real try number to the step log. A Worker Runtime restart no longer fails steps (previously possible in ~6 s). Tested against real Temporal (`dispatch-restart.int.test.ts`).
+- C-2 a malformed `WORKER_RUNTIME_URL` is a named configuration error instead of a raw TypeError that could print the value; query and fragment are refused; the Control Plane Worker loads configuration inside its error handler.
+- C-3 documentation of the instance-lock order corrected.
+
 ## Known issues and technical debt
 
 - The builder seeds its state once from the cached workflow; if the cache is stale when it opens, the first save is a (safe) 409 instead of showing the newer draft up front. Edits typed while "Load latest draft" is in flight are replaced by the loaded draft.
