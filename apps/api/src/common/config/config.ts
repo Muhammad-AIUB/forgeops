@@ -32,9 +32,23 @@ const configSchema = z.object({
   TEMPORAL_API_KEY: z.string().min(1).optional(),
   /** When false the API runs without Temporal (execution start returns 503). Used by API-only tests. */
   TEMPORAL_ENABLED: booleanString.default(true),
-  WORKER_RUNTIME_URL: z.string().url().default('http://127.0.0.1:4100'),
-  DISPATCH_PRIVATE_KEY_PATH: z.string().default('../../.secrets/control-plane-ed25519.pem'),
-  WORKER_RUNTIME_PUBLIC_KEY_PATH: z.string().default('../../.secrets/worker-runtime-ed25519.pub.pem'),
+  /** Worker Runtime base URL. http(s) only; production requires https unless the host is loopback (ADR-021 §4.1). */
+  WORKER_RUNTIME_URL: z
+    .string()
+    .url()
+    .refine((u) => ['http:', 'https:'].includes(new URL(u).protocol), 'must be http or https')
+    // No userinfo: nothing secret travels in the dispatch URL (security re-review F-09).
+    .refine((u) => new URL(u).username === '' && new URL(u).password === '', 'must not contain credentials')
+    .default('http://127.0.0.1:4100'),
+  /**
+   * Dispatch keys (Control Plane Worker only; the API never dispatches). Outside production they default to
+   * the local-development `.secrets/` files; in production the Control Plane Worker refuses to start
+   * without explicit paths (DispatchKeyStore, ADR-021 security assessment F-03).
+   */
+  DISPATCH_PRIVATE_KEY_PATH: z.string().min(1).optional(),
+  WORKER_RUNTIME_PUBLIC_KEY_PATH: z.string().min(1).optional(),
+  /** Previous Worker Runtime public key, accepted during a key rotation only (F-06). */
+  WORKER_RUNTIME_PREVIOUS_PUBLIC_KEY_PATH: z.string().min(1).optional(),
   APPROVAL_TIMEOUT_SECONDS: z.coerce.number().int().min(60).default(24 * 60 * 60),
   /**
    * A committed approval decision whose signal is still undelivered this long after the decision needs
@@ -52,16 +66,34 @@ const configSchema = z.object({
    * only when a reverse proxy that overwrites X-Forwarded-For sits in front of the API.
    */
   TRUST_PROXY: z.string().default('false'),
-}).refine((c) => c.NODE_ENV !== 'production' || c.COOKIE_SECURE, {
-  message: 'COOKIE_SECURE must be true in production',
-  path: ['COOKIE_SECURE'],
-});
+})
+  .refine((c) => c.NODE_ENV !== 'production' || c.COOKIE_SECURE, {
+    message: 'COOKIE_SECURE must be true in production',
+    path: ['COOKIE_SECURE'],
+  })
+  .refine((c) => c.NODE_ENV !== 'production' || isTlsOrLoopback(c.WORKER_RUNTIME_URL), {
+    // Jobs and results are signed, but a plaintext channel off the host still exposes job input and output.
+    message: 'WORKER_RUNTIME_URL must use https in production unless it is a loopback address',
+    path: ['WORKER_RUNTIME_URL'],
+  });
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+function isTlsOrLoopback(url: string): boolean {
+  const parsed = new URL(url);
+  return parsed.protocol === 'https:' || LOOPBACK_HOSTS.has(parsed.hostname);
+}
 
 export type AppConfig = z.infer<typeof configSchema>;
 
 export const APP_CONFIG = Symbol('APP_CONFIG');
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  // Disabling TLS certificate verification process-wide would silently defeat the https requirement for
+  // the Worker Runtime and every other outbound TLS connection (Temporal, PostgreSQL). Refused in production.
+  if (env.NODE_ENV === 'production' && env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+    throw new Error('Invalid configuration: NODE_TLS_REJECT_UNAUTHORIZED must not disable TLS verification in production');
+  }
   const parsed = configSchema.safeParse(env);
   if (!parsed.success) {
     // Report field names only; never echo values (they may be secrets).

@@ -206,6 +206,67 @@ describe('ExecutionControlService (Control Plane Worker interface)', () => {
     expect(outcomes.filter((o) => o.duplicate === 'identical')).toHaveLength(5);
   });
 
+  // ADR-021 security re-review: exactly-once recording must hold for concurrent conflicting deliveries, late
+  // first deliveries, cross-execution deliveries and at the database level, not only in application code.
+  it('records one of several concurrent conflicting results and audits the rest', async () => {
+    await control.markRunning(id);
+    await control.markStepRunning(id, 'log', 1);
+    const outcomes = await Promise.all(
+      Array.from({ length: 5 }, (_, n) =>
+        control.recordStepResult({ executionId: id, stepId: 'log', attempt: 1, outcome: 'succeeded', output: { n } }),
+      ),
+    );
+    expect(outcomes.filter((o) => o.applied)).toHaveLength(1);
+    expect(outcomes.filter((o) => o.duplicate === 'conflicting')).toHaveLength(4);
+    const { rows } = await ctx.pool.query(`select count(*)::int as n from execution_step_results where execution_id = $1`, [id]);
+    expect(rows[0].n).toBe(1);
+    expect((await auditActions(ctx.pool, id)).filter((a) => a.action === 'execution.step_result_conflict')).toHaveLength(4);
+  });
+
+  it('refuses a first result that arrives after the execution became terminal; nothing is recorded', async () => {
+    await control.markRunning(id);
+    await control.markStepRunning(id, 'log', 1);
+    await control.markTimedOut(id, { reason: 'activity timeout', stepId: 'log' });
+    await expectCode(
+      control.recordStepResult({ executionId: id, stepId: 'log', attempt: 1, outcome: 'succeeded', output: {} }),
+      'INVALID_STATE_TRANSITION',
+    );
+    const { rows } = await ctx.pool.query(`select count(*)::int as n from execution_step_results where execution_id = $1`, [id]);
+    expect(rows[0].n).toBe(0);
+    expect(await executionRow(ctx.pool, id)).toMatchObject({ status: 'TIMED_OUT' });
+  });
+
+  it('refuses a result addressed to another execution whose step is not running', async () => {
+    await control.markRunning(id);
+    await control.markStepRunning(id, 'log', 1);
+    const other = await startExecution(owner, wf);
+    await control.markRunning(other);
+    await expectCode(
+      control.recordStepResult({ executionId: other, stepId: 'log', attempt: 1, outcome: 'succeeded', output: {} }),
+      'INVALID_STATE_TRANSITION',
+    );
+    await expectCode(
+      control.recordStepResult({ executionId: NOT_FOUND_ID, stepId: 'log', attempt: 1, outcome: 'succeeded', output: {} }),
+      'EXECUTION_NOT_FOUND',
+    );
+    expect(await stepStatuses(ctx.pool, id)).toMatchObject({ log: 'RUNNING' });
+    const { rows } = await ctx.pool.query(`select count(*)::int as n from execution_step_results`);
+    expect(rows[0].n).toBe(0);
+  });
+
+  it('enforces one result per (execution, step, attempt) in PostgreSQL itself', async () => {
+    await control.markRunning(id);
+    await control.markStepRunning(id, 'log', 1);
+    await control.recordStepResult({ executionId: id, stepId: 'log', attempt: 1, outcome: 'succeeded', output: {} });
+    // Bypasses the service: the unique index must refuse a second row even if application code were wrong.
+    await expect(
+      ctx.pool.query(
+        `insert into execution_step_results (execution_id, step_id, attempt, outcome, result_hash) values ($1, 'log', 1, 'succeeded', 'x')`,
+        [id],
+      ),
+    ).rejects.toMatchObject({ code: '23505' });
+  });
+
   it('failExecution marks the failing step FAILED and later steps SKIPPED; notifies the initiator once', async () => {
     await control.markRunning(id);
     await control.markStepRunning(id, 'log', 1);

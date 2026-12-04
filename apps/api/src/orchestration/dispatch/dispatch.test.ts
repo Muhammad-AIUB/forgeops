@@ -197,7 +197,7 @@ describe('ControlPlaneActivities.dispatchStep', () => {
     audit = { record: vi.fn().mockResolvedValue(undefined) };
     sentJobs = [];
     respond = genuine();
-    const keys = { get: () => ({ controlPlanePrivateKey: controlPlane.privateKey, workerRuntimePublicKey: workerRuntime.publicKey }) };
+    const keys = { get: () => ({ controlPlanePrivateKey: controlPlane.privateKey, workerRuntimePublicKeys: [workerRuntime.publicKey] }) };
     const client = {
       postJob: (j: SignedJob) => {
         sentJobs.push(j);
@@ -280,6 +280,8 @@ describe('ControlPlaneActivities.dispatchStep', () => {
     ['timeout', () => Promise.reject(new WorkerRuntimeTransportError('timeout'))],
     ['HTTP 503', () => Promise.resolve({ status: 503, body: { error: 'BUSY' } })],
     ['HTTP 500', () => Promise.resolve({ status: 500, body: { error: 'INTERNAL_ERROR' } })],
+    // Restart fence (security assessment F-02): a job issued before the runtime started is retried with a new jobId.
+    ['HTTP 503 restart fence', () => Promise.resolve({ status: 503, body: { error: 'JOB_PREDATES_RUNTIME' } })],
   ])('%s → retryable INFRASTRUCTURE, nothing recorded', async (_name, make) => {
     respond = make as () => Promise<WorkerRuntimeResponse>;
     const failure = await failureOf(activities.dispatchStep(input(), ctx()));
