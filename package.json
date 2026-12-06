@@ -18,7 +18,7 @@
     "lint": "npm run lint --workspaces && npm run lint:root",
     "test": "npm run test --workspaces --if-present",
     "keys:generate": "node scripts/generate-dispatch-keys.mjs",
-    "lint:root": "eslint scripts eslint.config.mjs --max-warnings 0"
+    "lint:root": "eslint scripts api eslint.config.mjs --max-warnings 0"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

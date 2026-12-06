@@ -8,3 +8,6 @@ coverage/
 .secrets/
 playwright-report/
 test-results/
+
+# Vercel CLI link and pulled environment files (project ids, pulled env values)
+.vercel/

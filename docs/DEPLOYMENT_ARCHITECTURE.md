@@ -31,7 +31,7 @@ Facts that matter for hosting:
 | Component | Runtime requirement | Public/private | Deployment target | Cost | Status |
 |---|---|---|---|---|---|
 | Web | Static + SPA fallback | Public | Vercel (Hobby) — config in `apps/web/vercel.json` | $0 | **Deployable**, but blocked today by the missing Vercel login on this machine (§6). The Node.js 20 blocker is resolved: the repository moved to Node.js 24 on 2026-12-04. Useless without an API. |
-| API | Node.js + TCP PostgreSQL + Temporal gRPC client, same-origin with SPA | Public | Vercel Function (zero-config NestJS) is plausible; not yet built or tested (spike E1/E9 not run) | $0 on Hobby (non-commercial use only) | **Blocked**: needs a reachable PostgreSQL and Temporal; a Vercel entry point is not written. |
+| API | Node.js + TCP PostgreSQL + Temporal gRPC client, same-origin with SPA | Public | Vercel Function: entry point `api/[...path].js` → `apps/api/src/vercel.ts` (2026-12-07), same project and origin as the SPA; see [`VERCEL_DEPLOYMENT.md`](VERCEL_DEPLOYMENT.md) | $0 on Hobby (non-commercial use only) | **Entry point written and verified locally only (not run on Vercel).** Still **blocked** for a working deployment: needs a reachable PostgreSQL and Temporal. |
 | PostgreSQL | Persistent DB | Private | Neon Free is the best $0 candidate (no card) | $0 | **Conditionally possible**: Neon Free gives 100 CU-h/month; an always-awake worker tick keeps compute on (~0.25 CU × 730 h ≈ 182 CU-h, **estimate**), so compute would be suspended mid-month. Not provisioned. |
 | Temporal | Durable orchestration | Private | Temporal Cloud (card + paid usage) or self-hosted (needs an always-on host with persistent disk) | **> $0** | **BLOCKED** |
 | Control Plane Worker | Always-on process, outbound gRPC | Private | Vercel Daemons (beta; Hobby quota lasts ~9–17 days/month; receives the deployment's env vars) or a paid/card-requiring container host | **> $0** for a whole month | **BLOCKED** |
@@ -74,6 +74,8 @@ Worker Runtime (always-on, separate project/secret scope, no DB/Temporal/API cre
 Temporal UI: provider console behind SSO, or local only — never exposed by ForgeOps.
 ```
 
+> **Update 2026-12-07:** the committed Vercel configuration serves the API as a function of the **same** Vercel project (Root Directory = repository root), so no cross-project proxy rewrite is needed; the boundaries below are unchanged. Details and the list of what is not verified on Vercel: [`VERCEL_DEPLOYMENT.md`](VERCEL_DEPLOYMENT.md).
+
 Secret boundaries (unchanged from ADR-021):
 - API: `DATABASE_URL`, `TEMPORAL_API_KEY`. No signing key.
 - Control Plane Worker: `DATABASE_URL`, `TEMPORAL_API_KEY`, dispatch private key, Worker Runtime public key.
@@ -99,7 +101,7 @@ Failure and recovery: API restarts are stateless; worker restarts resume from Te
 3. **Worker Runtime** — needs a private inbound endpoint with TLS and its own secret scope; no $0 host offers it; ADR-021 §4.1 forbids plain HTTP off localhost, and its key management/TTL/replay questions (ADR-021 §7) are still open.
 4. ~~**Vercel build itself**~~ — **resolved 2026-12-04.** The repository now pins Node.js 24 (`.nvmrc` 24.23.0, `engines.node` `24.x`). Node.js 24 was chosen over 22 because 22 reaches end of life on 2027-04-30 while 24 is supported until 2028-04-30 (Node.js release schedule), and Vercel builds 22.x, 24.x and 26.x. Verified locally on Node 24.23.0 (lint, typecheck, unit tests, integration tests, production build); CI result is recorded in `IMPLEMENTATION_PROGRESS.md`.
 5. **Vercel access** — the Vercel CLI on this machine is not logged in; the owner must log in (credentials are never entered by the assistant).
-6. **API on Vercel** — no Vercel Function entry point exists yet, and spike E1/E9 (NestJS on Vercel, Neon from a Function) has not been run. Fire-and-forget post-commit signals would need `waitUntil` on Vercel (the outbox keeps it correct, only slower).
+6. **API on Vercel** — the function entry point now exists (2026-12-07) and is verified locally, including `waitUntil` for the post-commit signal attempt, but it has **not been run on Vercel**, and spike E1/E9 (NestJS on Vercel, Neon from a Function) has not been run. It is a Temporal client only; the Control Plane Worker is not and cannot be started in it. See [`VERCEL_DEPLOYMENT.md`](VERCEL_DEPLOYMENT.md) §1 and §7.
 
 Deploying only the SPA would produce a public login page that cannot reach any API. That is not a working deployment, so it is recommended **only as a preview** to verify the build configuration.
 
