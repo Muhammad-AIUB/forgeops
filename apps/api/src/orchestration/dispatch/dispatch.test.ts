@@ -1,6 +1,7 @@
 import { generateKeyPairSync, randomUUID, sign, type KeyObject } from 'node:crypto';
-import { ApplicationFailure } from '@temporalio/activity';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApplicationFailure, CancelledFailure } from '@temporalio/activity';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AppError } from '../../common/errors/app-error';
 import { z } from 'zod';
 import {
   DISPATCH_PROTOCOL_VERSION,
@@ -17,11 +18,27 @@ import type { ApprovalsService } from '../../modules/approvals/approvals.service
 import type { AuditService } from '../../modules/audit/audit.service';
 import type { ExecutionControlService } from '../../modules/execution/execution-control.service';
 import type { ExecutionService } from '../../modules/execution/execution.service';
-import { ControlPlaneActivities, type DispatchContext } from '../activities/control-plane.activities';
+import { CONTROL_PLANE_WRITE_BOUNDS } from '../../common/database/bounded-transaction';
+import {
+  ControlPlaneActivities,
+  DISPATCH_PERSISTENCE_DEADLINE_MS,
+  DISPATCH_TIMEOUT_MARGIN_MS,
+  HEARTBEAT_INTERVAL_MS,
+  HEARTBEAT_TIMEOUT_MS,
+  HTTP_TIMEOUT_MARGIN_MS,
+  STATUS_CHECK_TIMEOUT_MS,
+  type DispatchContext,
+} from '../activities/control-plane.activities';
 import type { DispatchStepInput } from '../activities/activity-types';
 import type { DispatchKeyStore } from './dispatch-keys';
 import { InvalidResultError, JobInputTooLargeError, buildJobPayload, hashJob, signJob, verifyResult } from './job-envelope';
 import { WorkerRuntimeTransportError, type WorkerRuntimeClient, type WorkerRuntimeResponse } from './worker-runtime.client';
+
+// verifyResult runs unchanged; the Medium-1 tests make it throw an unexpected (non-verdict) error once.
+vi.mock('./job-envelope', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./job-envelope')>();
+  return { ...actual, verifyResult: vi.fn(actual.verifyResult) };
+});
 
 const controlPlane = generateKeyPairSync('ed25519');
 const workerRuntime = generateKeyPairSync('ed25519');
@@ -161,7 +178,7 @@ describe('verifyResult (ADR-021 §4.5 order)', () => {
 
 describe('ControlPlaneActivities.dispatchStep', () => {
   let execution: { recordStepResult: ReturnType<typeof vi.fn>; appendLog: ReturnType<typeof vi.fn> };
-  let audit: { record: ReturnType<typeof vi.fn> };
+  let audit: { recordBounded: ReturnType<typeof vi.fn> };
   let respond: (j: SignedJob) => Promise<WorkerRuntimeResponse>;
   let sentJobs: SignedJob[];
   let activities: ControlPlaneActivities;
@@ -194,10 +211,10 @@ describe('ControlPlaneActivities.dispatchStep', () => {
       recordStepResult: vi.fn().mockResolvedValue({ applied: true, duplicate: null }),
       appendLog: vi.fn().mockResolvedValue(undefined),
     };
-    audit = { record: vi.fn().mockResolvedValue(undefined) };
+    audit = { recordBounded: vi.fn().mockResolvedValue(undefined) };
     sentJobs = [];
     respond = genuine();
-    const keys = { get: () => ({ controlPlanePrivateKey: controlPlane.privateKey, workerRuntimePublicKey: workerRuntime.publicKey }) };
+    const keys = { get: () => ({ controlPlanePrivateKey: controlPlane.privateKey, workerRuntimePublicKeys: [workerRuntime.publicKey] }) };
     const client = {
       postJob: (j: SignedJob) => {
         sentJobs.push(j);
@@ -258,8 +275,8 @@ describe('ControlPlaneActivities.dispatchStep', () => {
     expect(failure.type).toBe('INVALID_RESULT');
     expect(failure.nonRetryable).toBe(true);
     expect(execution.recordStepResult).not.toHaveBeenCalled();
-    expect(audit.record).toHaveBeenCalledTimes(1);
-    expect(audit.record.mock.calls[0]![0]).toMatchObject({
+    expect(audit.recordBounded).toHaveBeenCalledTimes(1);
+    expect(audit.recordBounded.mock.calls[0]![0]).toMatchObject({
       action: 'dispatch.invalid_result',
       severity: 'security',
       targetId: i.executionId,
@@ -269,7 +286,7 @@ describe('ControlPlaneActivities.dispatchStep', () => {
 
   it('keeps the security event: an audit write failure makes the try retryable', async () => {
     respond = genuine((r) => r, forger.privateKey);
-    audit.record.mockRejectedValueOnce(new Error('db down'));
+    audit.recordBounded.mockRejectedValueOnce(new Error('db down'));
     const failure = await failureOf(activities.dispatchStep(input(), ctx()));
     expect(failure.nonRetryable).toBe(false);
     expect(execution.recordStepResult).not.toHaveBeenCalled();
@@ -280,13 +297,15 @@ describe('ControlPlaneActivities.dispatchStep', () => {
     ['timeout', () => Promise.reject(new WorkerRuntimeTransportError('timeout'))],
     ['HTTP 503', () => Promise.resolve({ status: 503, body: { error: 'BUSY' } })],
     ['HTTP 500', () => Promise.resolve({ status: 500, body: { error: 'INTERNAL_ERROR' } })],
+    // Restart fence (security assessment F-02): a job issued before the runtime started is retried with a new jobId.
+    ['HTTP 503 restart fence', () => Promise.resolve({ status: 503, body: { error: 'JOB_PREDATES_RUNTIME' } })],
   ])('%s → retryable INFRASTRUCTURE, nothing recorded', async (_name, make) => {
     respond = make as () => Promise<WorkerRuntimeResponse>;
     const failure = await failureOf(activities.dispatchStep(input(), ctx()));
     expect(failure.type).toBe('INFRASTRUCTURE');
     expect(failure.nonRetryable).toBe(false);
     expect(execution.recordStepResult).not.toHaveBeenCalled();
-    expect(audit.record).not.toHaveBeenCalled();
+    expect(audit.recordBounded).not.toHaveBeenCalled();
   });
 
   it('a job rejected with 4xx is a permanent failure (sanitised code)', async () => {
@@ -348,5 +367,356 @@ describe('ControlPlaneActivities.dispatchStep', () => {
     const failure = await failureOf(activities.dispatchStep(input(), ctx()));
     expect(failure.nonRetryable).toBe(false);
     expect(failure.message).not.toContain('secret');
+  });
+
+  describe('Worker Runtime restart and retry limits (C-1)', () => {
+    // core.checksum: Registry maximumAttempts 3 (runLimit). A plan made by dispatchPlanFor gives Temporal 6 tries.
+    const T = 6;
+    const notConnected = () => Promise.reject(new WorkerRuntimeTransportError('not_connected'));
+    const fenced = () => Promise.resolve({ status: 503, body: { error: 'JOB_PREDATES_RUNTIME' } });
+    const logLines = () => execution.appendLog.mock.calls.map((c) => c[3] as string);
+
+    it('dispatch while the runtime restarts (no connection) is retryable, records nothing and says the job was not run', async () => {
+      respond = notConnected;
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      expect(failure.message).toBe('Worker Runtime not ready (no connection)');
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+      expect(logLines()).toEqual(['Try 1 of up to 6: Worker Runtime not ready (no connection); the job was not run; retrying']);
+    });
+
+    it('a job refused by the restart fence is retryable and the next try gets a new jobId', async () => {
+      respond = fenced;
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      expect(logLines()[0]).toContain('Worker Runtime not ready (503 JOB_PREDATES_RUNTIME); the job was not run');
+      respond = genuine();
+      await expect(activities.dispatchStep(input({ maximumAttempts: T }), ctx(2))).resolves.toMatchObject({ outcome: 'succeeded' });
+      expect(sentJobs[0]!.payload.jobId).not.toBe(sentJobs[1]!.payload.jobId);
+    });
+
+    it('"not ready" keeps retrying beyond the Registry limit, up to the plan tries', async () => {
+      respond = notConnected;
+      for (const tryNo of [3, 4, 5]) {
+        const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(tryNo)));
+        expect(failure.nonRetryable).toBe(false);
+      }
+      // Every log line names Temporal's real try number.
+      expect(logLines().map((l) => l.split(':')[0])).toEqual(['Try 3 of up to 6', 'Try 4 of up to 6', 'Try 5 of up to 6']);
+    });
+
+    it('a success after "not ready" tries is recorded exactly once', async () => {
+      respond = genuine();
+      const i = input({ maximumAttempts: T });
+      await expect(activities.dispatchStep(i, ctx(5))).resolves.toEqual({ outcome: 'succeeded', duplicate: null });
+      expect(execution.recordStepResult).toHaveBeenCalledTimes(1);
+      expect(execution.recordStepResult.mock.calls[0]![0]).toMatchObject({ executionId: i.executionId, attempt: 1, outcome: 'succeeded' });
+    });
+
+    it('"not ready" on the last try ends the step with a clear non-retryable failure', async () => {
+      respond = fenced;
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(T)));
+      expect(failure).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(failure.message).toBe('Worker Runtime not ready (503 JOB_PREDATES_RUNTIME) on try 6 of 6; no tries left');
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+      expect(execution.appendLog).not.toHaveBeenCalled();
+    });
+
+    it('a plan recorded before C-1 (Temporal tries = Registry limit) keeps its old limit', async () => {
+      respond = notConnected;
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: 3 }), ctx(3)));
+      expect(failure).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(failure.message).toContain('on try 3 of 3');
+    });
+
+    it.each([
+      ['timeout', () => Promise.reject(new WorkerRuntimeTransportError('timeout'))],
+      ['broken connection', () => Promise.reject(new WorkerRuntimeTransportError('unreachable'))],
+      ['HTTP 500', () => Promise.resolve({ status: 500, body: { error: 'INTERNAL_ERROR' } })],
+    ])('%s (the job may have run) is retried only below the Registry limit', async (_name, make) => {
+      respond = make as () => Promise<WorkerRuntimeResponse>;
+      const retried = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(2)));
+      expect(retried).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      expect(logLines()[0]).toMatch(/^Try 2 failed: .*; the job may have run; retrying \(up to try 3\)$/);
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(3)));
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toContain('not retried beyond try 3');
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+    });
+
+    it('the Registry limit is never above the plan tries', async () => {
+      respond = () => Promise.reject(new WorkerRuntimeTransportError('timeout'));
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: 2 }), ctx(2)));
+      expect(final.nonRetryable).toBe(true);
+    });
+
+    it('a retryable failed outcome becomes final at the Registry limit, not at the plan tries', async () => {
+      respond = failedOutcome(true);
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(3)));
+      expect(final).toMatchObject({ type: 'TRANSIENT', nonRetryable: true });
+      expect(execution.recordStepResult).toHaveBeenCalledTimes(1);
+      expect(execution.recordStepResult.mock.calls[0]![0]).toMatchObject({ outcome: 'failed' });
+    });
+
+    it.each([
+      ['invalid signature / key mismatch (job direction)', 401, 'INVALID_SIGNATURE'],
+      ['expired job', 403, 'JOB_EXPIRED'],
+      ['job not yet valid', 403, 'JOB_NOT_YET_VALID'],
+      ['invalid envelope', 400, 'INVALID_ENVELOPE'],
+      ['unsupported protocol', 400, 'UNSUPPORTED_PROTOCOL'],
+      ['registry version mismatch', 409, 'REGISTRY_VERSION_MISMATCH'],
+    ])('%s is permanent on the first try, even with tries left', async (_name, status, code) => {
+      respond = () => Promise.resolve({ status, body: { error: code } });
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'PERMANENT', nonRetryable: true });
+      expect(failure.message).toBe(`Worker Runtime rejected the job (${status} ${code})`);
+      expect(execution.appendLog).not.toHaveBeenCalled();
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+    });
+
+    it('a result signed with an untrusted key (key mismatch, result direction) is INVALID_RESULT, never retried', async () => {
+      respond = genuine((r) => r, forger.privateKey);
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'INVALID_RESULT', nonRetryable: true });
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+    });
+
+    it('a cancelled dispatch is reported as cancellation, not as a retryable failure', async () => {
+      respond = () => Promise.reject(new WorkerRuntimeTransportError('aborted'));
+      await expect(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1))).rejects.toBeInstanceOf(CancelledFailure);
+      expect(execution.appendLog).not.toHaveBeenCalled();
+    });
+
+    it('a cancel that arrives while logging the retry (execution CANCELLING) stops the retries', async () => {
+      respond = notConnected;
+      execution.appendLog.mockRejectedValueOnce(AppError.conflict('INVALID_STATE_TRANSITION', 'cancelling'));
+      const executions = { getStatus: vi.fn().mockResolvedValue('CANCELLING') };
+      Object.assign(activities, { executions });
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(failure).toMatchObject({ type: 'EXECUTION_CANCELLING', nonRetryable: true });
+    });
+
+    it('503 BUSY (refused before execution) is "not ready": retried beyond the Registry limit, up to the plan tries', async () => {
+      respond = () => Promise.resolve({ status: 503, body: { error: 'BUSY' } });
+      const retried = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(4)));
+      expect(retried).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      expect(logLines()).toEqual(['Try 4 of up to 6: Worker Runtime not ready (503 BUSY); the job was not run; retrying']);
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(T)));
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toBe('Worker Runtime not ready (503 BUSY) on try 6 of 6; no tries left');
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['503 with another code', { error: 'OVERLOADED' }, '503 OVERLOADED'],
+      ['503 without a code', {}, '503 UNKNOWN'],
+      ['503 with an unsanitary code', { error: 'BUSY; rm -rf' }, '503 UNKNOWN'],
+    ])('%s is NOT treated like BUSY: the job may have run, Registry limit applies', async (_name, body, detail) => {
+      respond = () => Promise.resolve({ status: 503, body });
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(3)));
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toBe(`Worker Runtime ${detail} on try 3; the job may have run, so it is not retried beyond try 3`);
+    });
+  });
+
+  describe('errors after the job may have run respect the Registry limit (Medium-1)', () => {
+    // core.checksum: Registry maximumAttempts 3; release.simulated-deploy: 2. The plan gives Temporal 6 tries.
+    const T = 6;
+    const logLines = () => execution.appendLog.mock.calls.map((c) => c[3] as string);
+    const dbDown = () => new Error('connection to postgres://user:secret@db terminated');
+    const deployInput = () =>
+      input({ activityType: 'release.simulated-deploy', inputs: { environment: 'staging', version: 'v1.0.0' }, maximumAttempts: T });
+    const deployResult = genuine((r) => ({ ...r, output: { simulated: true, environment: 'staging', version: 'v1.0.0', deploymentRef: 'sim-1' } }));
+
+    it.each([
+      ['core.checksum (Registry limit 3)', () => input({ maximumAttempts: T }), 3],
+      ['release.simulated-deploy (Registry limit 2)', deployInput, 2],
+    ])('%s: a verified success whose recording fails is retried only below the limit', async (_name, make, limit) => {
+      if (limit === 2) respond = deployResult;
+      execution.recordStepResult.mockRejectedValue(dbDown());
+      for (let tryNo = 1; tryNo < limit; tryNo += 1) {
+        const retried = await failureOf(activities.dispatchStep(make(), ctx(tryNo)));
+        expect(retried).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      }
+      // Before the fix this try was retryable and Temporal ran the job again, up to try 6.
+      const final = await failureOf(activities.dispatchStep(make(), ctx(limit)));
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toBe(`recordStepResult failed on try ${limit}; the job may have run, so it is not retried beyond try ${limit}`);
+      expect(final.message).not.toContain('secret');
+      // Never classified as "not ready": no "the job was not run" line, no try budget beyond the limit.
+      expect(logLines().some((l) => l.includes('the job was not run'))).toBe(false);
+    });
+
+    it('a failed outcome whose final recording fails ends the step at the limit', async () => {
+      respond = failedOutcome(false);
+      execution.recordStepResult.mockRejectedValue(dbDown());
+      const early = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(1)));
+      expect(early).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false }); // try 1 of 3: within the Registry limit
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(3)));
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toContain('not retried beyond try 3');
+    });
+
+    it('a recording rejected because the execution is CANCELLING still ends as cancellation at the limit', async () => {
+      execution.recordStepResult.mockRejectedValue(AppError.conflict('INVALID_STATE_TRANSITION', 'cancelling'));
+      Object.assign(activities, { executions: { getStatus: vi.fn().mockResolvedValue('CANCELLING') } });
+      const failure = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(3)));
+      expect(failure).toMatchObject({ type: 'EXECUTION_CANCELLING', nonRetryable: true });
+    });
+
+    it('a duplicate recording (earlier try committed) is idempotent: returned as a duplicate, not an error', async () => {
+      execution.recordStepResult.mockResolvedValue({ applied: false, duplicate: 'identical' });
+      await expect(activities.dispatchStep(input({ maximumAttempts: T }), ctx(2))).resolves.toEqual({ outcome: 'succeeded', duplicate: 'identical' });
+    });
+
+    it.each([
+      ['forged result', () => genuine((r) => r, forger.privateKey)],
+      ['oversized response', () => () => Promise.reject(new WorkerRuntimeTransportError('too_large'))],
+    ])('%s whose security audit write fails: retried below the limit, INVALID_RESULT at it', async (_name, make) => {
+      respond = make();
+      audit.recordBounded.mockRejectedValue(dbDown());
+      const retried = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(2)));
+      expect(retried).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(3)));
+      expect(final).toMatchObject({ type: 'INVALID_RESULT', nonRetryable: true });
+      expect(final.message).toMatch(/^Worker Runtime result rejected \(\w+\); the security event could not be recorded/);
+      expect(final.message).toContain('not retried beyond try 3');
+      expect(final.message).not.toContain('secret');
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+    });
+
+    it('an unexpected error while checking the result is "may have run", never "not ready"', async () => {
+      vi.mocked(verifyResult).mockImplementationOnce(() => {
+        throw new TypeError('unexpected');
+      });
+      const retried = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(2)));
+      expect(retried).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      expect(logLines()).toEqual(['Try 2 failed: Worker Runtime result could not be checked; the job may have run; retrying (up to try 3)']);
+
+      vi.mocked(verifyResult).mockImplementationOnce(() => {
+        throw new TypeError('unexpected');
+      });
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(3)));
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toBe('Worker Runtime result could not be checked on try 3; the job may have run, so it is not retried beyond try 3');
+      expect(execution.recordStepResult).not.toHaveBeenCalled();
+      expect(audit.recordBounded).not.toHaveBeenCalled();
+    });
+
+    it('a plan recorded before C-1 (Temporal tries = Registry limit) behaves as before', async () => {
+      execution.recordStepResult.mockRejectedValue(dbDown());
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: 3 }), ctx(3)));
+      expect(final.nonRetryable).toBe(true); // was retryable on the last try; Temporal stopped there anyway
+      expect(final.type).toBe('INFRASTRUCTURE');
+    });
+
+    it('a try ABOVE the Registry limit (reachable after "not ready" tries) never retries a recording failure', async () => {
+      // Catches a `>=` → `===` mistake in the limit check: try 4 > runLimit 3 must still be final.
+      execution.recordStepResult.mockRejectedValue(dbDown());
+      const final = await failureOf(activities.dispatchStep(input({ maximumAttempts: T }), ctx(4)));
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toBe('recordStepResult failed on try 4; the job may have run, so it is not retried beyond try 3');
+    });
+  });
+
+  describe('bounded persistence: a hung database write cannot outlive the try (Medium-1 hang gap)', () => {
+    const T = 6;
+    const never = <V>() => new Promise<V>(() => undefined);
+    let beats: ReturnType<typeof vi.fn<() => void>>;
+    const timedCtx = (temporalAttempt: number): DispatchContext => ({
+      temporalAttempt,
+      heartbeat: beats,
+      cancellationSignal: new AbortController().signal,
+    });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      beats = vi.fn<() => void>();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Starts a dispatch, lets `ms` of (fake) time pass, and returns its failure. */
+    async function failureAfter(p: Promise<unknown>, ms: number): Promise<ApplicationFailure> {
+      const settled = failureOf(p);
+      await vi.advanceTimersByTimeAsync(ms);
+      return settled;
+    }
+
+    it('timing budget: module bounds < activity deadline; deadline + status check fit the start-to-close margin', () => {
+      expect(CONTROL_PLANE_WRITE_BOUNDS.deadlineMs).toBeLessThan(DISPATCH_PERSISTENCE_DEADLINE_MS);
+      expect(CONTROL_PLANE_WRITE_BOUNDS.lockTimeoutMs).toBeLessThan(CONTROL_PLANE_WRITE_BOUNDS.deadlineMs);
+      expect(CONTROL_PLANE_WRITE_BOUNDS.statementTimeoutMs).toBeLessThan(CONTROL_PLANE_WRITE_BOUNDS.deadlineMs);
+      // After the HTTP timeout, (DISPATCH_TIMEOUT_MARGIN_MS − HTTP_TIMEOUT_MARGIN_MS) remain before start-to-close.
+      expect(DISPATCH_PERSISTENCE_DEADLINE_MS + STATUS_CHECK_TIMEOUT_MS).toBeLessThan(DISPATCH_TIMEOUT_MARGIN_MS - HTTP_TIMEOUT_MARGIN_MS);
+      expect(DISPATCH_PERSISTENCE_DEADLINE_MS).toBeLessThan(HEARTBEAT_TIMEOUT_MS);
+    });
+
+    it('heartbeats continue while the result is being recorded, and stop once the hung write times out', async () => {
+      execution.recordStepResult.mockImplementation(never);
+      const settled = failureOf(activities.dispatchStep(input({ maximumAttempts: T }), timedCtx(3)));
+      await vi.advanceTimersByTimeAsync(DISPATCH_PERSISTENCE_DEADLINE_MS - 1);
+      // One heartbeat when the job is sent, then one per interval while the write hangs (before the fix: none).
+      expect(beats.mock.calls.length).toBe(1 + Math.floor((DISPATCH_PERSISTENCE_DEADLINE_MS - 1) / HEARTBEAT_INTERVAL_MS));
+      await vi.advanceTimersByTimeAsync(1);
+      const final = await settled;
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toBe('recordStepResult timed out on try 3; the job may have run, so it is not retried beyond try 3');
+      const afterwards = beats.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10 * HEARTBEAT_TIMEOUT_MS);
+      expect(beats.mock.calls.length).toBe(afterwards); // no heartbeat once the try has ended
+    });
+
+    it.each([
+      ['core.checksum (Registry limit 3)', () => input({ maximumAttempts: T }), 3],
+      [
+        'release.simulated-deploy (Registry limit 2)',
+        () => input({ activityType: 'release.simulated-deploy', inputs: { environment: 'staging', version: 'v1.0.0' }, maximumAttempts: T }),
+        2,
+      ],
+    ])('%s: a recording that hangs is a bounded failure, retried only below the limit', async (_name, make, limit) => {
+      if (limit === 2) respond = genuine((r) => ({ ...r, output: { simulated: true, environment: 'staging', version: 'v1.0.0', deploymentRef: 'sim-1' } }));
+      execution.recordStepResult.mockImplementation(never);
+      const retried = await failureAfter(activities.dispatchStep(make(), timedCtx(limit - 1)), DISPATCH_PERSISTENCE_DEADLINE_MS);
+      expect(retried).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      expect(retried.message).toBe('recordStepResult timed out');
+      const final = await failureAfter(activities.dispatchStep(make(), timedCtx(limit)), DISPATCH_PERSISTENCE_DEADLINE_MS);
+      expect(final).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: true });
+      expect(final.message).toBe(`recordStepResult timed out on try ${limit}; the job may have run, so it is not retried beyond try ${limit}`);
+    });
+
+    it('a hung invalid-result audit write is bounded: retried below the limit, INVALID_RESULT at it', async () => {
+      respond = genuine((r) => r, forger.privateKey);
+      audit.recordBounded.mockImplementation(never);
+      const retried = await failureAfter(activities.dispatchStep(input({ maximumAttempts: T }), timedCtx(2)), DISPATCH_PERSISTENCE_DEADLINE_MS);
+      expect(retried).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false });
+      const final = await failureAfter(activities.dispatchStep(input({ maximumAttempts: T }), timedCtx(3)), DISPATCH_PERSISTENCE_DEADLINE_MS);
+      expect(final).toMatchObject({ type: 'INVALID_RESULT', nonRetryable: true });
+      expect(final.message).toContain('the security event could not be recorded');
+    });
+
+    it('a hung step-log write while retrying a "not ready" try is bounded too', async () => {
+      respond = () => Promise.resolve({ status: 503, body: { error: 'BUSY' } });
+      execution.appendLog.mockImplementation(never);
+      const failure = await failureAfter(activities.dispatchStep(input({ maximumAttempts: T }), timedCtx(4)), DISPATCH_PERSISTENCE_DEADLINE_MS);
+      expect(failure).toMatchObject({ type: 'INFRASTRUCTURE', nonRetryable: false }); // the job did not run: try limit 6 applies
+    });
+
+    it('a hung CANCELLING check after a rejected write is bounded and the rejection stands', async () => {
+      execution.recordStepResult.mockRejectedValue(AppError.conflict('INVALID_STATE_TRANSITION', 'x'));
+      Object.assign(activities, { executions: { getStatus: vi.fn().mockImplementation(never) } });
+      const failure = await failureAfter(activities.dispatchStep(input({ maximumAttempts: T }), timedCtx(1)), STATUS_CHECK_TIMEOUT_MS);
+      expect(failure).toMatchObject({ type: 'STATE_REJECTED', nonRetryable: true });
+    });
+
+    it('a write that finishes before the deadline is unaffected (no spurious timeout)', async () => {
+      execution.recordStepResult.mockImplementation(
+        () => new Promise((resolve) => setTimeout(() => resolve({ applied: true, duplicate: null }), DISPATCH_PERSISTENCE_DEADLINE_MS - 100)),
+      );
+      const p = activities.dispatchStep(input({ maximumAttempts: T }), timedCtx(1));
+      await vi.advanceTimersByTimeAsync(DISPATCH_PERSISTENCE_DEADLINE_MS);
+      await expect(p).resolves.toEqual({ outcome: 'succeeded', duplicate: null });
+    });
   });
 });

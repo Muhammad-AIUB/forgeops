@@ -5,7 +5,7 @@
   "description": "Local smoke test: one Temporal Workflow calls one Activity against the local Temporal dev server. Not the ForgeOps Control Plane Worker or Worker Runtime.",
   "type": "module",
   "engines": {
-    "node": ">=20.3.0"
+    "node": "24.x"
   },
   "scripts": {
     "build": "tsc",
@@ -21,7 +21,7 @@
     "@temporalio/workflow": "1.27.0"
   },
   "devDependencies": {
-    "@types/node": "^20.19.0",
+    "@types/node": "^24.19.0",
     "typescript": "7.0.2"
   }
 }

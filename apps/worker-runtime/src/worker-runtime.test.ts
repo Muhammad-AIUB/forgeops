@@ -50,7 +50,7 @@ function verifyResult(result: SignedResult): boolean {
 }
 
 function newProcessor(): JobProcessor {
-  return new JobProcessor({ controlPlanePublicKey: controlPlane.publicKey, workerRuntimePrivateKey: workerRuntime.privateKey, now });
+  return new JobProcessor({ controlPlanePublicKey: controlPlane.publicKey, workerRuntimePrivateKey: workerRuntime.privateKey, now, startedAt: clock - 60_000 });
 }
 
 function rejectionCode(fn: () => unknown): string {
@@ -230,7 +230,7 @@ describe('HTTP server', () => {
   beforeAll(async () => {
     clock = Date.now();
     server = createWorkerRuntimeServer(
-      new JobProcessor({ controlPlanePublicKey: controlPlane.publicKey, workerRuntimePrivateKey: workerRuntime.privateKey }),
+      new JobProcessor({ controlPlanePublicKey: controlPlane.publicKey, workerRuntimePrivateKey: workerRuntime.privateKey, startedAt: Date.now() - 60_000 }),
     );
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

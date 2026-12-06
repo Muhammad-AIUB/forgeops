@@ -6,7 +6,7 @@ This plan turns the accepted ADRs (001–022) into code. It does not change any 
 
 ## 1. Repository layout
 
-npm workspaces (npm is the package manager already used in this repository; Node.js 20.20 baseline).
+npm workspaces (npm is the package manager already used in this repository; Node.js 24 baseline since 2026-12-04, previously 20.20).
 
 ```
 apps/
@@ -37,7 +37,7 @@ orchestration/              Temporal client adapter (used only by Execution), in
 
 Module rules (ADR-002, ADR-003, ADR-022): each module owns its tables and Drizzle schema file; no cross-module foreign keys; cross-module calls go through the other module's exported service (its public interface), never its repository or tables.
 
-## 2. Technology versions (Node 20 compatible)
+## 2. Technology versions (Node 24)
 
 | Area | Choice |
 |---|---|
@@ -51,7 +51,7 @@ Module rules (ADR-002, ADR-003, ADR-022): each module owns its tables and Drizzl
 | Frontend | React 19, Vite 8, React Router 7, TanStack Query 5, Tailwind CSS 4, lucide-react |
 | Tests | Vitest 4 (+ `unplugin-swc` for Nest decorators), `@temporalio/testing`, Testcontainers 11.14.0 PostgreSQL, Playwright (ADR-018), Testing Library + jsdom 26 |
 
-Versions that require Node 22 (Vitest 5, React Router 8, jsdom 27+, nestjs-pino 5) are not used.
+The runtime moved from Node.js 20 (end of life 2026-04-30, no longer built by Vercel) to Node.js 24 on 2026-12-04. Package upgrades that the old Node 20 pin ruled out (Vitest 5, React Router 8, jsdom 27+, nestjs-pino 5) are now possible but were **not** made in that change; each needs its own upgrade and test run.
 
 ## 3. Roles and permissions
 
@@ -137,7 +137,9 @@ Defined once in `packages/contracts` and implemented in `apps/worker-runtime`. N
 |---|---|
 | Job and result authentication (ADR-021 §4.2) | Ed25519-signed job envelopes (Control Plane key) and Ed25519-signed result envelopes (Worker Runtime key), as ADR-021 recommends. Keys generated locally by `npm run keys:generate` into a git-ignored folder. |
 | Job validity window | 60 s |
-| Replay cache | In memory in the Worker Runtime |
+| Replay cache | In memory in the Worker Runtime, plus a restart fence (2026-12-04, ADR-025 Proposed); one runtime instance only |
+| Key rotation | One previous public key per direction (2026-12-04, ADR-025 Proposed) |
+| Worker Runtime process restrictions | Minimal environment + Node.js permission model via `npm run start` (2026-12-04, ADR-025 Proposed); OS/container isolation not solved |
 | Payload limits | 256 KB job input, 256 KB result output |
 | Registry location and sync | `packages/contracts`, versioned with the code; both processes build from the same commit |
 | Approval timeout (ADR-007) | 24 h (configurable) |

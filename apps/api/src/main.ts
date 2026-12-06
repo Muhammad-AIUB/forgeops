@@ -4,7 +4,7 @@ import { loadConfig } from './common/config/config';
 async function main(): Promise<void> {
   const config = loadConfig();
   const app = await createApp(config);
-  await app.listen(config.PORT, '127.0.0.1');
+  await app.listen(config.PORT, config.HOST);
 }
 
 main().catch((err: unknown) => {
