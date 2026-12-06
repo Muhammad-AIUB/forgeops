@@ -60,6 +60,13 @@ export default defineConfig(
     languageOptions: { globals: { ...globals.node } },
   },
 
+  // Vercel Function shim (CommonJS on purpose: it loads the `tsc` output of apps/api; see the file header).
+  {
+    files: ['api/**/*.js'],
+    languageOptions: { sourceType: 'commonjs', globals: { ...globals.node } },
+    rules: { '@typescript-eslint/no-require-imports': 'off' },
+  },
+
   // Shared contracts: imported by the API (Node) and the web app (browser), so neither environment's globals.
   {
     files: ['packages/contracts/src/**/*.ts'],
