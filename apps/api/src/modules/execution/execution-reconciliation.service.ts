@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { and, asc, inArray, isNotNull, lte, ne } from 'drizzle-orm';
+import { and, asc, inArray, isNotNull, lte, notInArray } from 'drizzle-orm';
 import {
   ACTIVE_EXECUTION_STATUSES,
   isTerminalExecutionStatus,
@@ -53,6 +53,10 @@ interface RequestSource {
  * Namespace-wide breaker (ADR-023): when at least 3 inspected workflows, and at least half of those
  * inspected, are `not_found`, the pattern points to a wrong Temporal namespace or address, so none is failed.
  * The scan and the operator endpoint apply the same rule.
+ *
+ * The counts must come from more than the executions due in one scan: executions become due at staggered times, so a
+ * wrong address would show one or two `not_found` per scan and never reach three. Before a `not_found` is acted on,
+ * the scan therefore widens the sample with `probeNamespace` (see reconcileOrphanedExecutions).
  */
 export function isSuspectedMisconfiguration(notFound: number, inspected: number): boolean {
   return notFound >= 3 && notFound * 2 >= inspected;
@@ -87,8 +91,10 @@ const DETAIL: Record<Exclude<ExecutionReconciliationDto['outcome'], 'deferred'> 
  * timed out, or cancelled without a ForgeOps cancel → FAILED (ORCHESTRATION_WORKFLOW_UNAVAILABLE).
  * Cancelled while the execution is CANCELLING → CANCELLED (existing cancellation semantics). Completed →
  * unchanged and reported (the interpreter records the outcome before completing, so this needs a human).
- * Not found → FAILED only after a second `not_found` at least 60 s later, and never when many workflows in
- * one scan are missing at once. Temporal unreachable, or any other error → unchanged (deferred).
+ * Not found → FAILED only after a second `not_found` at least 60 s later, and never when many workflows are
+ * missing at once (the scan's own sample plus a read-only probe of other active workflows, taken only when a
+ * `not_found` is about to be acted on) or when the scan is partial. Temporal unreachable, or any other error →
+ * unchanged (deferred).
  *
  * The confirmation, recheck and audit-once state is kept in memory per process: a restart only delays a
  * reconciliation. Correctness rests on the execution row lock in ExecutionControlService.
@@ -140,7 +146,7 @@ export class ExecutionReconciliationService {
     if (state === 'not_found') {
       // The operator path applies the same namespace-wide breaker as the scan: one manual request must not
       // fail an execution while many other workflows are also reported missing (wrong namespace/address).
-      const probe = await this.probeNamespace(row.id, opts.batchSize - 1);
+      const probe = await this.probeNamespace([row.id], opts.batchSize - 1);
       if (probe === 'unavailable') return this.result(row.id, 'deferred', state, 'TEMPORAL_UNAVAILABLE', row.status);
       misconfigured = isSuspectedMisconfiguration(probe.notFound + 1, probe.inspected + 1);
       if (misconfigured) {
@@ -154,15 +160,16 @@ export class ExecutionReconciliationService {
   }
 
   /**
-   * Describes up to `limit` other active executions' workflows (read-only) so a single-execution request can
-   * apply the namespace-wide breaker. Any Temporal error makes the answer uncertain.
+   * Describes up to `limit` other active executions' workflows (read-only), excluding `excludeIds`, so the
+   * namespace-wide breaker can use evidence beyond the executions at hand (a single-execution request, or a scan
+   * whose due executions are too few). Any Temporal error makes the answer uncertain.
    */
-  private async probeNamespace(excludeId: string, limit: number): Promise<{ notFound: number; inspected: number } | 'unavailable'> {
+  private async probeNamespace(excludeIds: string[], limit: number): Promise<{ notFound: number; inspected: number } | 'unavailable'> {
     if (limit <= 0) return { notFound: 0, inspected: 0 };
     const others = await this.store.db
       .select({ id: executions.id })
       .from(executions)
-      .where(and(inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES]), isNotNull(executions.temporalWorkflowId), ne(executions.id, excludeId)))
+      .where(and(inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES]), isNotNull(executions.temporalWorkflowId), notInArray(executions.id, excludeIds)))
       .orderBy(asc(executions.updatedAt), asc(executions.id))
       .limit(limit);
     let notFound = 0;
@@ -219,15 +226,38 @@ export class ExecutionReconciliationService {
       }
     }
     const missing = described.filter((d) => d.state === 'not_found').length;
-    const misconfigured = isSuspectedMisconfiguration(missing, described.length);
+    let notFound = missing;
+    let inspected = described.length;
+    let misconfigured = isSuspectedMisconfiguration(notFound, inspected);
+    // A partial scan (Temporal failed midway) cannot establish that a workflow is really gone: no `not_found` is
+    // acted on. Other states (terminated, failed, ...) are definitive answers about that one workflow.
+    let holdNotFound = result.temporalUnavailable;
+    if (!misconfigured && !holdNotFound && described.some((d) => d.state === 'not_found' && this.notFoundConfirmed(d.row.id, opts))) {
+      // About to fail an execution on `not_found`, with too little evidence in this scan alone (executions become due
+      // at staggered times): read-only describe of other active workflows, once per scan, only now (M-1).
+      const probe = await this.probeNamespace(due.map((r) => r.id), opts.batchSize);
+      if (probe === 'unavailable') {
+        result.temporalUnavailable = true;
+        holdNotFound = true;
+      } else {
+        notFound += probe.notFound;
+        inspected += probe.inspected;
+        misconfigured = isSuspectedMisconfiguration(notFound, inspected);
+      }
+    }
     if (misconfigured) {
       result.suspectedMisconfiguration = true;
       this.logger.error(
-        { event: 'execution_reconciliation.suspected_misconfiguration', notFound: missing, inspected: described.length },
+        { event: 'execution_reconciliation.suspected_misconfiguration', notFound, inspected, source: 'scan' },
         'Many orchestration workflows reported missing at once; no execution was failed (check TEMPORAL_NAMESPACE / TEMPORAL_ADDRESS)',
       );
     }
     for (const { row, state } of described) {
+      if (state === 'not_found' && holdNotFound && !misconfigured) {
+        // Held, not inspected: retried on the next run, and any earlier `not_found` stays recorded.
+        result.deferred++;
+        continue;
+      }
       this.lastChecked.set(row.id, now);
       result.checked++;
       let dto: ExecutionReconciliationDto;
@@ -251,6 +281,12 @@ export class ExecutionReconciliationService {
   }
 
   // ---------------------------------------------------------------- helpers
+
+  /** A previous `not_found` for this execution is at least `notFoundConfirmMs` old, so the next one may act. */
+  private notFoundConfirmed(executionId: string, opts: { notFoundConfirmMs: number }): boolean {
+    const first = this.firstNotFound.get(executionId);
+    return first !== undefined && Date.now() - first >= opts.notFoundConfirmMs;
+  }
 
   private async apply(
     row: ExecutionRow,
