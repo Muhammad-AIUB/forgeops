@@ -1,6 +1,6 @@
 import { Client } from 'pg';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest';
 import { CSRF_HEADER, type ExecutionReconciliationDto } from '@forgeops/contracts';
 import { ApprovalsService, type CreateApprovalRequestInput } from '../../src/modules/approvals/approvals.service';
 import { ExecutionControlService } from '../../src/modules/execution/execution-control.service';
@@ -352,6 +352,145 @@ describe('Orchestration reconciliation (ADR-023)', () => {
         gateway.describeWorkflow = describe;
       }
       expect((await executionRow(ctx.pool, executionId)).status).toBe('WAITING_FOR_APPROVAL');
+    });
+
+    /**
+     * M-1: the scan breaker must not depend on how many executions happen to be due in one tick. Executions become
+     * due at staggered times (their `updated_at` differs), so a wrong TEMPORAL_ADDRESS (same namespace) shows up as
+     * one or two `not_found` answers per tick, never three at once.
+     *
+     * These tests use the production scan defaults (2 min idle, 5 min recheck, 60 s confirmation) and move only the
+     * JavaScript clock (`Date`), which is what the service reads. `touch` makes an execution "recently changed", so
+     * it is not due in the next tick; every other execution has been idle long enough.
+     */
+    describe('namespace-wide breaker with staggered due times (M-1)', () => {
+      const TICK_MS = 6 * 60_000; // longer than the recheck (5 min) and the confirmation (60 s) intervals
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date());
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      /** Moves the clock forward and marks `notDue` as just changed, then runs one scan with the production defaults. */
+      async function tick(notDue: string[] = []): Promise<Awaited<ReturnType<ExecutionReconciliationService['reconcileOrphanedExecutions']>>> {
+        vi.setSystemTime(Date.now() + TICK_MS);
+        if (notDue.length > 0) await ctx.pool.query(`update executions set updated_at = $2 where id = any($1::uuid[])`, [notDue, new Date(Date.now())]);
+        return reconciliation.reconcileOrphanedExecutions();
+      }
+      const statuses = async (execs: string[]) => (await Promise.all(execs.map(async (e) => (await executionRow(ctx.pool, e)).status))) as string[];
+      const missingAll = (execs: string[]) => execs.forEach((e) => gateway.workflowStates.set(e, 'not_found'));
+      const allWaiting = (execs: string[]) => execs.map(() => 'WAITING_FOR_APPROVAL');
+
+      it('two executions due per tick on a wrong cluster: nothing is failed even though each tick sees fewer than three', async () => {
+        const [b, c, d] = (await Promise.all([waitingExecution(), waitingExecution(), waitingExecution()])).map((o) => o.executionId) as [string, string, string];
+        const all = [executionId, b, c, d];
+        missingAll(all);
+
+        // Tick 1: only A is due. First `not_found`: unconfirmed, nothing to decide yet.
+        expect(await tick([b, c, d])).toMatchObject({ checked: 1, reconciledFailed: 0, suspectedMisconfiguration: false });
+        // Tick 2: A (second `not_found`, confirmable) and B (first) are due: two missing of two inspected, but C and
+        // D, not yet due, are missing too. Before the fix A was failed here.
+        expect(await tick([c, d])).toMatchObject({ checked: 2, reconciledFailed: 0, suspectedMisconfiguration: true });
+        expect(await statuses(all)).toEqual(allWaiting(all));
+        // Later ticks keep holding while the rest become due.
+        expect(await tick([d])).toMatchObject({ checked: 3, reconciledFailed: 0, suspectedMisconfiguration: true });
+        expect(await tick()).toMatchObject({ checked: 4, reconciledFailed: 0, suspectedMisconfiguration: true });
+        expect(await statuses(all)).toEqual(allWaiting(all));
+        const deferrals = (await auditActions(ctx.pool, executionId)).filter((a) => a.action === 'execution.reconciliation_deferred');
+        expect(deferrals.map((a) => a.metadata.reason)).toEqual(['SUSPECTED_MISCONFIGURATION']);
+      });
+
+      it('one execution due per tick, repeated NOT_FOUND across separate ticks: nothing is failed', async () => {
+        const [b, c] = (await Promise.all([waitingExecution(), waitingExecution()])).map((o) => o.executionId) as [string, string];
+        const all = [executionId, b, c];
+        missingAll(all);
+        // Each execution is the only one due in its tick; A is inspected a second time in the last tick.
+        const targets: Array<[string, string[]]> = [
+          [executionId, [b, c]],
+          [b, [executionId, c]],
+          [c, [executionId, b]],
+          [executionId, [b, c]],
+        ];
+        for (const [i, [, notDue]] of targets.entries()) {
+          // Only the last tick acts on a `not_found` (A's second): it is the one that needs, and finds, the evidence.
+          expect(await tick(notDue)).toMatchObject({ checked: 1, reconciledFailed: 0, suspectedMisconfiguration: i === targets.length - 1 });
+          expect(await statuses(all)).toEqual(allWaiting(all));
+        }
+      });
+
+      it('a healthy namespace with one genuinely missing workflow still fails it after the confirming second check', async () => {
+        const others = (await Promise.all([waitingExecution(), waitingExecution()])).map((o) => o.executionId);
+        gateway.workflowStates.set(executionId, 'not_found'); // the others default to `running`
+        expect(await tick(others)).toMatchObject({ checked: 1, deferred: 1, reconciledFailed: 0 });
+        expect((await executionRow(ctx.pool, executionId)).status).toBe('WAITING_FOR_APPROVAL');
+        expect(await tick(others)).toMatchObject({ checked: 1, reconciledFailed: 1, suspectedMisconfiguration: false });
+        expect((await executionRow(ctx.pool, executionId)).status).toBe('FAILED');
+        expect(await statuses(others)).toEqual(allWaiting(others));
+      });
+
+      it('a lone active execution that is genuinely missing is still failed (no other evidence to probe)', async () => {
+        gateway.workflowStates.set(executionId, 'not_found');
+        expect(await tick()).toMatchObject({ deferred: 1, reconciledFailed: 0 });
+        expect(await tick()).toMatchObject({ reconciledFailed: 1, suspectedMisconfiguration: false });
+        expect((await executionRow(ctx.pool, executionId)).status).toBe('FAILED');
+        expect(gateway.describes).toEqual([executionId, executionId]); // nothing else existed to probe
+      });
+
+      it('a terminated workflow is failed without any extra Temporal call (the probe is only for `not_found`)', async () => {
+        const others = (await Promise.all([waitingExecution(), waitingExecution()])).map((o) => o.executionId);
+        gateway.workflowStates.set(executionId, 'terminated');
+        expect(await tick(others)).toMatchObject({ checked: 1, reconciledFailed: 1 });
+        expect(gateway.describes).toEqual([executionId]);
+      });
+
+      it('the first `not_found` of an execution does not probe either: nothing is decided yet', async () => {
+        const others = (await Promise.all([waitingExecution(), waitingExecution()])).map((o) => o.executionId);
+        gateway.workflowStates.set(executionId, 'not_found');
+        await tick(others);
+        expect(gateway.describes).toEqual([executionId]);
+      });
+
+      it('a partial run (Temporal fails midway) never fails an execution on its `not_found`, and resumes afterwards', async () => {
+        const b = (await waitingExecution()).executionId;
+        gateway.workflowStates.set(executionId, 'not_found');
+        expect(await tick([b])).toMatchObject({ checked: 1, deferred: 1 }); // A: first `not_found`, recorded
+        // A and B are both due; the scan describes A first (older, ties broken by id), then B fails.
+        const describe = gateway.describeWorkflow.bind(gateway);
+        gateway.describeWorkflow = async (id: string) => {
+          if (id === b) throw temporalDown();
+          return describe(id);
+        };
+        try {
+          const partial = await tick();
+          expect(partial).toMatchObject({ temporalUnavailable: true, reconciledFailed: 0 });
+          expect(await statuses([executionId, b])).toEqual(allWaiting([executionId, b]));
+        } finally {
+          gateway.describeWorkflow = describe;
+        }
+        // Temporal is back and B is healthy: the held decision is taken now, on complete evidence.
+        expect(await tick()).toMatchObject({ temporalUnavailable: false, reconciledFailed: 1 });
+        expect(await statuses([executionId, b])).toEqual(['FAILED', 'WAITING_FOR_APPROVAL']);
+      });
+
+      it('a breaker probe that cannot reach Temporal changes nothing and is reported as unavailable', async () => {
+        const b = (await waitingExecution()).executionId;
+        gateway.workflowStates.set(executionId, 'not_found');
+        await tick([b]); // A: first `not_found`
+        const describe = gateway.describeWorkflow.bind(gateway);
+        gateway.describeWorkflow = async (id: string) => {
+          if (id === b) throw temporalDown(); // only the probe reads B: B is not due
+          return describe(id);
+        };
+        try {
+          expect(await tick([b])).toMatchObject({ temporalUnavailable: true, reconciledFailed: 0, deferred: 1 });
+        } finally {
+          gateway.describeWorkflow = describe;
+        }
+        expect((await executionRow(ctx.pool, executionId)).status).toBe('WAITING_FOR_APPROVAL');
+        expect(await tick([b])).toMatchObject({ reconciledFailed: 1 });
+      });
     });
 
     it('repeated reconciliation applies the transition once', async () => {
