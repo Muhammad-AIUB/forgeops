@@ -43,7 +43,7 @@ The protocol details are a recommended design and are not yet approved.
   - A forged or malformed result is not recorded.
   - It fails the attempt as non-retryable and creates an audit security event.
 - **Duplicates:** duplicate results for the same `executionId + stepId + attempt` are deduplicated by Execution. Conflicting duplicates are audited.
-- **Failures:** an unreachable or timed-out Worker Runtime is a transient failure, retried by Temporal with a new `jobId`.
+- **Failures:** an unreachable or timed-out Worker Runtime is a transient failure, retried by Temporal with a new `jobId` within a bounded try limit. A try where the job certainly did not run (no connection, restart fence, busy) may use up to 6 tries (about 60 s); a try that may have run the activity (including one whose verified result could not be recorded, because the database failed or hung past its bounded deadline) is retried only within the Registry's `maximumAttempts`; a rejected job (bad signature, expired, ...) is never retried. A database timeout does not prove that nothing was stored (a `COMMIT` sent before the deadline can still complete on the server); first-wins recording keeps such a result on retry. Three open cases can still retry a try that may have run up to the try limit instead of the Registry limit: a try that Temporal itself times out (Control Plane Worker crash or freeze, Temporal connection lost for more than 30 s); `EHOSTUNREACH` or `ENETUNREACH` reported after the job was delivered, which is treated as "not ready" (Low-1); and, on plain http, a `503 BUSY` answered by something on the path after forwarding the job (Low-2) (`FAILURE_HANDLING.md` §1, §2.1).
 
 ## 3. Approval Policy
 
@@ -65,6 +65,15 @@ The protocol details are a recommended design and are not yet approved.
 
 The MVP will start with registered activities.
 
+Implemented (2026-12-04, `docs/security/ADR-021-SECURITY-ASSESSMENT.md`, ADR-025 Proposed):
+
+- minimal environment: the launcher passes only Worker Runtime settings; the runtime refuses to start with control-plane credentials and scrubs its environment;
+- Node.js permission model: reads only of its code, its runtime dependency closure and key files; no writes, child processes, worker threads, add-ons, WASI or inspector (required in production). The permission model follows symbolic links and junctions, so the repository `node_modules` (which links to the other workspaces) is never allowed as a whole, and the launch is refused if an allowed directory links outside the allowlist (re-review 2026-12-05);
+- restart fence and in-memory replay cache; key rotation with one previous key;
+- single-instance lock per host (loopback port 4101); other hosts or containers are not detected.
+
+Not implemented (infrastructure): dedicated OS user or container, network egress filtering, CPU/memory limits, per-job sandbox. The permission model is a guard rail, not a security sandbox.
+
 Untrusted build and test workloads must use an isolated execution environment before being enabled.
 
 ## 6. Future Improvements
@@ -74,4 +83,4 @@ Untrusted build and test workloads must use an isolated execution environment be
 - Network access restrictions.
 - Secret injection and rotation.
 - Stronger execution isolation.
-- Dispatch key management (generation, storage, rotation, revocation) — open in ADR-021.
+- Dispatch key storage in a secret manager and automated rotation (manual rotation with a previous key is implemented; ADR-025 Proposed).

@@ -1,5 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { DRIZZLE, type Database, type DbOrTx } from '../../common/database/database.module';
+import type { Pool } from 'pg';
+import { boundedTransaction, CONTROL_PLANE_WRITE_BOUNDS } from '../../common/database/bounded-transaction';
+import { DRIZZLE, PG_POOL, type Database, type DbOrTx } from '../../common/database/database.module';
 import type { ActorRef } from '../../common/auth/auth-user';
 import { auditEvents } from './audit.schema';
 
@@ -43,7 +45,18 @@ export function sanitizeMetadata(input: Record<string, unknown> | undefined): Re
  */
 @Injectable()
 export class AuditService {
-  constructor(@Inject(DRIZZLE) private readonly db: Database) {}
+  constructor(
+    @Inject(DRIZZLE) private readonly db: Database,
+    @Inject(PG_POOL) private readonly pool: Pool,
+  ) {}
+
+  /**
+   * `record()` with the Control Plane Worker's write bounds (statement, lock and idle timeouts, hard deadline):
+   * for the dispatch activity, which must not wait on a hung database after a job may have run.
+   */
+  async recordBounded(input: AuditRecordInput): Promise<void> {
+    await boundedTransaction(this.pool, CONTROL_PLANE_WRITE_BOUNDS, (tx) => this.record(input, tx));
+  }
 
   async record(input: AuditRecordInput, tx?: DbOrTx): Promise<void> {
     await (tx ?? this.db).insert(auditEvents).values({

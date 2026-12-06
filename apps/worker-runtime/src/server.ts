@@ -6,8 +6,21 @@ import { JobProcessor, JobRejection } from './job-processor';
 export const MAX_BODY_BYTES = 300 * 1024;
 /** Concurrent jobs; further requests get 503 so a flood cannot exhaust the process. */
 export const MAX_CONCURRENT_JOBS = 32;
+/** Open connections; beyond this the server refuses new sockets (slow or idle clients cannot pile up). */
+export const MAX_CONNECTIONS = 2 * MAX_CONCURRENT_JOBS;
+/**
+ * Time allowed to receive the whole request body. `requestTimeout` is disabled because core.wait may run
+ * for minutes, so without this a client that sends its body slowly could hold a connection indefinitely
+ * (ADR-021 security assessment F-08).
+ */
+export const BODY_TIMEOUT_MS = 10_000;
+
+export interface ServerOptions {
+  bodyTimeoutMs?: number;
+}
 
 class BodyTooLarge extends Error {}
+class BodyTimeout extends Error {}
 
 /**
  * Plain `node:http` server (no framework). Routes:
@@ -15,7 +28,12 @@ class BodyTooLarge extends Error {}
  * - GET /healthz `{ status, registryVersion }` only.
  * Errors are `{ error: <code> }` with no stack traces or input echoes.
  */
-export function createWorkerRuntimeServer(processor: JobProcessor, log: (msg: string) => void = () => undefined): Server {
+export function createWorkerRuntimeServer(
+  processor: JobProcessor,
+  log: (msg: string) => void = () => undefined,
+  options: ServerOptions = {},
+): Server {
+  const bodyTimeoutMs = options.bodyTimeoutMs ?? BODY_TIMEOUT_MS;
   let active = 0;
   const shutdown = new AbortController();
 
@@ -28,6 +46,7 @@ export function createWorkerRuntimeServer(processor: JobProcessor, log: (msg: st
   server.on('close', () => shutdown.abort());
   server.requestTimeout = 0; // core.wait may legitimately take up to 300 s; the client enforces its own timeout.
   server.headersTimeout = 10_000;
+  server.maxConnections = MAX_CONNECTIONS;
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const path = (req.url ?? '').split('?')[0];
@@ -42,10 +61,15 @@ export function createWorkerRuntimeServer(processor: JobProcessor, log: (msg: st
 
     let raw: string;
     try {
-      raw = await readBody(req, MAX_BODY_BYTES);
+      raw = await readBody(req, MAX_BODY_BYTES, bodyTimeoutMs);
     } catch (err) {
       if (err instanceof BodyTooLarge) {
         send(res, 413, { error: 'PAYLOAD_TOO_LARGE' }, true);
+        return;
+      }
+      if (err instanceof BodyTimeout) {
+        send(res, 408, { error: 'BODY_TIMEOUT' }, true);
+        req.destroy();
         return;
       }
       return send(res, 400, { error: 'INVALID_BODY' });
@@ -87,7 +111,7 @@ export function createWorkerRuntimeServer(processor: JobProcessor, log: (msg: st
   return server;
 }
 
-function readBody(req: IncomingMessage, limit: number): Promise<string> {
+function readBody(req: IncomingMessage, limit: number, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > limit) {
@@ -98,20 +122,29 @@ function readBody(req: IncomingMessage, limit: number): Promise<string> {
     const chunks: Buffer[] = [];
     let size = 0;
     let failed = false;
+    const timer = setTimeout(() => {
+      if (failed) return;
+      failed = true;
+      reject(new BodyTimeout());
+    }, timeoutMs);
+    timer.unref();
     req.on('data', (chunk: Buffer) => {
       if (failed) return;
       size += chunk.length;
       if (size > limit) {
         failed = true;
+        clearTimeout(timer);
         reject(new BodyTooLarge());
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      clearTimeout(timer);
       if (!failed) resolve(Buffer.concat(chunks).toString('utf8'));
     });
     req.on('error', (err) => {
+      clearTimeout(timer);
       if (!failed) {
         failed = true;
         reject(err);

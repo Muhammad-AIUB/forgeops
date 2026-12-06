@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
+import type { Pool } from 'pg';
 import { and, eq, lt, sql } from 'drizzle-orm';
 import {
   FAILURE_CATEGORIES,
@@ -10,7 +11,8 @@ import {
   type OrchestrationWorkflowState,
 } from '@forgeops/contracts';
 import type { ActorRef } from '../../common/auth/auth-user';
-import type { DbOrTx, Tx } from '../../common/database/database.module';
+import { boundedTransaction, CONTROL_PLANE_WRITE_BOUNDS } from '../../common/database/bounded-transaction';
+import { PG_POOL, type DbOrTx, type Tx } from '../../common/database/database.module';
 import { AppError } from '../../common/errors/app-error';
 import { AuditService } from '../audit/audit.service';
 import { executionLogs, executions, executionStepResults, executionSteps, type ExecutionRow, type ExecutionStepRow } from './execution.schema';
@@ -66,6 +68,7 @@ export class ExecutionControlService {
   constructor(
     private readonly store: ExecutionStateStore,
     private readonly audit: AuditService,
+    @Inject(PG_POOL) private readonly pool: Pool,
   ) {}
 
   private get db() {
@@ -154,6 +157,10 @@ export class ExecutionControlService {
   /**
    * Records a step result idempotently by executionId + stepId + attempt (ADR-001). First wins.
    * An identical duplicate is ignored; a conflicting duplicate is not applied and is audited as a security event.
+   *
+   * Bounded (CONTROL_PLANE_WRITE_BOUNDS): called by the dispatch activity after a job may have run, so a hung
+   * database must end in an error inside the activity, not in a Temporal timeout. The result row, step update,
+   * result logs and conflict audit event still commit together or not at all.
    */
   async recordStepResult(input: StepResultInput): Promise<StepResultOutcome> {
     assertAttempt(input.attempt);
@@ -167,7 +174,7 @@ export class ExecutionControlService {
       input.outcome === 'failed' ? (input.failure ?? { category: 'PERMANENT' as const, message: 'The step failed.' }) : undefined;
     const resultHash = stepResultHash({ outcome: input.outcome, output: input.output, failure });
 
-    return this.db.transaction(async (tx) => {
+    return boundedTransaction(this.pool, CONTROL_PLANE_WRITE_BOUNDS, async (tx) => {
       const row = await this.store.lock(tx, input.executionId);
       const [existing] = await tx
         .select()
@@ -407,10 +414,11 @@ export class ExecutionControlService {
 
   /**
    * Appends a bounded log entry: messages are cut to 1000 characters; at most 2000 entries per execution,
-   * the last slot being a single warning. Extra entries are dropped silently.
+   * the last slot being a single warning. Extra entries are dropped silently. Bounded like `recordStepResult`
+   * (the dispatch activity logs retried tries); the slot update and the insert are one transaction.
    */
   async appendLog(executionId: string, stepId: string | null, level: LogLevel, message: string): Promise<void> {
-    await this.insertLog(this.db, executionId, stepId, level, message);
+    await boundedTransaction(this.pool, CONTROL_PLANE_WRITE_BOUNDS, (tx) => this.insertLog(tx, executionId, stepId, level, message));
   }
 
   // ---------------------------------------------------------------- helpers
