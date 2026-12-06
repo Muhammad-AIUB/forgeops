@@ -239,17 +239,19 @@ Assessment: `docs/security/ADR-021-SECURITY-ASSESSMENT.md` (threat model, findin
 
 Independent re-review (2026-12-05, assessment §11–§12): fixed a High link escape in the restricted launch (workspace links in the repository `node_modules` let the runtime read `apps/api/.env`); the restriction check now requires `fs.read` and `inspector` to be denied; a host-local single-instance lock (loopback port 4101); `canonicalJson` refuses non-JSON objects; `WORKER_RUNTIME_URL` without credentials and no disabled TLS verification in production. Added real-PostgreSQL tests for conflicting concurrent results, late and cross-execution results and the unique index.
 
-Committed locally as `86b93d3` (code) and `446686f` (documentation); not pushed, CI not run on them.
+Committed as `86b93d3` (code) and `446686f` (documentation). When this note was first written they were committed locally only, not pushed, and CI had not run on them; they are now pushed in PR #3 (see "Current state of these commits" below).
 
-Post-commit review (2026-12-05, assessment §13; committed locally after `446686f`, not pushed):
+Post-commit review (2026-12-05, assessment §13; committed after `446686f`; not pushed when this note was first written, now pushed in PR #3):
 - C-1 restart retries: dispatch failures are classified as "not ready" (job not run: no connection, `JOB_PREDATES_RUNTIME`, `BUSY`), "may have run" or "permanent". The step plan gives Temporal 6 tries (backoff covers 60 s, at most 10); only "not ready" tries go beyond the Registry's `maximumAttempts`. Each retried try logs Temporal's real try number to the step log. A Worker Runtime restart no longer fails steps (previously possible in ~6 s). Tested against real Temporal (`dispatch-restart.int.test.ts`).
 - C-2 a malformed `WORKER_RUNTIME_URL` is a named configuration error instead of a raw TypeError that could print the value; query and fragment are refused; the Control Plane Worker loads configuration inside its error handler.
 - C-3 documentation of the instance-lock order corrected.
 
-Independent review of those commits (2026-12-05, assessment §14; follow-up committed locally as `ccad011`, documentation in the commit that follows it, **not pushed**):
+Independent review of those commits (2026-12-05, assessment §14; follow-up committed as `ccad011`, documentation in the commit that follows it; **not pushed** when this note was first written, now pushed in PR #3):
 - Medium-1 fixed: after the Worker Runtime answered, a failure to record the verified result, to write the invalid-result audit event, or to check the result is retried only below the Registry's `maximumAttempts` (it had used the raised 6-try limit). Tested on real Temporal (`dispatch-restart.int.test.ts`) and real PostgreSQL (`execution-control.int.test.ts`, transaction rollback).
 - Medium-1 hang gap fixed (final review): heartbeats run until the dispatch try ends, and its database writes are bounded (`boundedTransaction`: SET LOCAL statement/lock/idle-in-transaction timeouts, pool connect timeout, 8 s deadline that destroys the connection; 9 s activity deadline), so a hung database cannot end the try through Temporal's heartbeat timeout. Tested on real PostgreSQL (`bounded-transaction.int.test.ts`, lock waits in `execution-control.int.test.ts`) and real Temporal (hung recording → 3 and 2 runs).
 - Open: Medium-2 ("not ready" tries use up Temporal try numbers), Low-1 (`EHOSTUNREACH`/`ENETUNREACH` after delivery), Low-2 (unsigned 503 on plain http), part of Low-3 (one weak C-1 unit test, test port race).
+
+Current state of these commits (recorded 2026-12-06): all of them are pushed in PR #3. CI run `47445738217` (workflow CI, event `pull_request`, head `003c2793c77b81bcd210b7c18fd351ab89c7c610`) completed with conclusion `success`; all four jobs passed: Lint (ESLint), Typecheck and unit tests, API integration tests, and Full-stack smoke and browser E2E. This does not change ADR-025, which stays **Proposed**; the open items above and the limitations in the ADR remain.
 
 ## Known issues and technical debt
 
