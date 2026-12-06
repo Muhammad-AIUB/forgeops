@@ -103,17 +103,19 @@ Failure and recovery: API restarts are stateless; worker restarts resume from Te
 
 Deploying only the SPA would produce a public login page that cannot reach any API. That is not a working deployment, so it is recommended **only as a preview** to verify the build configuration.
 
-## 7. Minimum decision needed to complete deployment
+## 7. Alternatives outside the current constraints (not selected, not approved)
 
-Any **one** of the following unblocks a real end-to-end deployment; each is the owner's call:
+**No production hosting design is selected, and production hosting is unresolved.** The owner's constraints stay in force: **absolute infrastructure budget of $0, no VPS, Vercel-first**. Under them (§1, §4, §6) a complete, secure, always-on deployment is not possible today.
 
-| Option | What changes | Approx. cost |
-|---|---|---|
-| A. Allow a small monthly budget | Temporal Cloud (pay-as-you-go) + one always-on container host for the two workers (separate services) + Neon paid compute | Usage-based; Temporal Cloud has no published free tier; worker hosts from ~$4–7/month each (2026-11-30 evaluation) |
-| B. Allow one small VPS (or reuse the owner's own always-on machine) | Run Temporal (with PostgreSQL persistence), both workers in separate containers/users on one host; keep web on Vercel | VPS price; $0 only on hardware the owner already runs 24/7 |
-| C. Accept a non-production demo | Run Temporal + workers on the owner's machine while demonstrating, exposed only through the Vercel-hosted SPA via a tunnel to the API | $0, not production (downtime whenever the machine is off) |
+The table records what each alternative would change, so that the owner can see the consequence of relaxing a constraint if the owner ever chooses to. **Each of A and B breaks a current constraint, so neither is available under the constraints as written. None is recommended, selected or approved, and choosing any of them would need the owner's explicit decision and an approved ADR.**
 
-The assistant recommends **A or B**; C is not production and is listed only for completeness. Option B also matches the accepted ADR-013/015/016/017 most closely.
+| Alternative | What would change | Constraint it conflicts with | Approx. cost |
+|---|---|---|---|
+| A. A small monthly budget | Temporal Cloud (pay-as-you-go) + one always-on container host for the two workers (separate services) + Neon paid compute | $0 budget | Usage-based; Temporal Cloud has no published free tier; worker hosts from ~$4–7/month each (2026-11-30 evaluation) |
+| B. One small VPS (or the owner's own always-on machine) | Run Temporal (with PostgreSQL persistence) and both workers in separate containers/users on one host; keep web on Vercel | No VPS; $0 only on hardware the owner already runs 24/7 | VPS price |
+| C. A non-production demo | Run Temporal + workers on the owner's machine while demonstrating, exposed only through the Vercel-hosted SPA via a tunnel to the API | None, but it is **not production** (downtime whenever the machine is off) and does not solve hosting | $0 |
+
+Neutral note, not a recommendation: ADR-013/015/016/017 still describe a single-server shape, and the owner's direction on deployment is under review (see the status above).
 
 ## 8. Estimated operational cost
 
