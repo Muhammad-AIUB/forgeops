@@ -69,21 +69,18 @@ The Worker Runtime must receive **no other variable**: no `DATABASE_URL`, no Tem
 - Generate passwords with a CSPRNG (for example `openssl rand -base64 24`) directly into the secret store; do not paste them into shell history or chat.
 - Separate values per environment (preview, production).
 
-## 3. Vercel (web)
+## 3. Vercel (web and API)
 
-Configuration is committed in `apps/web/vercel.json`. In the Vercel project:
-1. Import `Muhammad-AIUB/forgeops`; **Root Directory** `apps/web`; framework Vite (from `vercel.json`).
-2. Install `cd ../.. && npm ci`; build `cd ../.. && npm run build -w @forgeops/contracts && npm run build -w @forgeops/web`; output `dist` (all from `vercel.json`).
-3. **Node.js version:** the repository pins Node.js 24 (`.nvmrc` 24.23.0, root `package.json` `engines.node` = `24.x`). Vercel reads `engines` and builds with its latest 24.x; set the project's Node.js Version to 24.x as well so the two agree.
-4. Environment variables: none.
-5. When an API origin exists, add a same-origin proxy rewrite **before** the SPA fallback (not verified):
-   ```json
-   { "source": "/api/:path*", "destination": "https://API_ORIGIN/api/:path*" }
-   ```
-   and set the API's `TRUST_PROXY` to match the hops in front of it. Keep `COOKIE_SECURE=true`.
+Full guide: [`VERCEL_DEPLOYMENT.md`](VERCEL_DEPLOYMENT.md) (project settings, routing, variables per component, serverless behaviour, validation record, first-preview checklist). Summary:
+
+1. One Vercel project serves the SPA and the API on one origin. Import `Muhammad-AIUB/forgeops`; **Root Directory** is the repository root (`.`). Configuration is the root `vercel.json`: install `npm ci`, build `npm run build -w @forgeops/contracts && npm run build -w @forgeops/api && npm run build -w @forgeops/web`, output `apps/web/dist`, SPA fallback that never matches `/api/*`, function `api/[...path].js` (loads `apps/api/dist/vercel.js`), security headers, immutable asset caching.
+2. **Node.js version:** the repository pins Node.js 24 (`.nvmrc` 24.23.0, `engines.node` = `24.x`). Set the project's Node.js Version to 24.x as well.
+3. Environment variables for the API function are listed in `VERCEL_DEPLOYMENT.md` §4 (a subset of §2 above). The web app needs none. `DISPATCH_*`, `WORKER_RUNTIME_*` and the signing keys never go on the Vercel project.
+4. The Control Plane Worker, the Worker Runtime and Temporal **cannot run on Vercel Functions** and have no host yet; without them an execution cannot start or finish.
+5. `apps/web/vercel.json` (Root Directory `apps/web`) remains the **web-only** configuration for a static preview with no API. The older cross-project proxy rewrite (`/api/:path*` to another origin) is no longer the proposed path.
 6. Deploy a **preview** first; promote to production only after §1 and an end-to-end check (§5).
 
-Login (owner action): `npx vercel login` in a terminal, then `npx vercel link` inside `apps/web`. The assistant never enters credentials.
+Login (owner action): `npx vercel login` in a terminal, then `npx vercel link` at the repository root. The assistant never enters credentials.
 
 ## 4. Database and migrations (not verified on a hosted database)
 
