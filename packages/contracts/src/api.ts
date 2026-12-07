@@ -99,6 +99,80 @@ export const listMembersQuerySchema = paginationQuerySchema.extend({
   active: z.enum(['true', 'false']).optional(),
 });
 
+// ---------- Invitations (ADR-026) ----------
+/** Derived, never stored (ADR-026 §2). ACCEPTED, REVOKED and EXPIRED are terminal. */
+export const INVITATION_STATUSES = ['PENDING', 'ACCEPTED', 'REVOKED', 'EXPIRED'] as const;
+export const invitationStatusSchema = z.enum(INVITATION_STATUSES);
+export type InvitationStatus = z.infer<typeof invitationStatusSchema>;
+
+/** Why a PENDING invitation cannot be accepted; computed when read, never stored (ADR-026 §6). */
+export const INVITATION_BLOCKED_REASONS = ['EMAIL_TAKEN'] as const;
+export type InvitationBlockedReason = (typeof INVITATION_BLOCKED_REASONS)[number];
+
+/** API error codes of the invitation endpoints (ADR-026 §6, §8). */
+export const INVITATION_INVALID = 'INVITATION_INVALID';
+export const INVITATION_NOT_PENDING = 'INVITATION_NOT_PENDING';
+export const INVITATION_LIMIT = 'INVITATION_LIMIT';
+export const EMAIL_TAKEN = 'EMAIL_TAKEN';
+
+/**
+ * Raw invitation token: 32 random bytes, base64url, 43 characters (ADR-026 §3). The message is a fixed string so a
+ * validation error never echoes the submitted value (§13).
+ */
+export const invitationTokenSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/, 'Invalid invitation token');
+
+export const createInvitationRequestSchema = z
+  .object({ email: emailSchema, role: z.enum(ROLES), displayName: displayNameSchema.optional() })
+  .strict();
+export type CreateInvitationRequest = z.infer<typeof createInvitationRequestSchema>;
+
+export const listInvitationsQuerySchema = paginationQuerySchema.extend({ status: invitationStatusSchema.optional() });
+export type ListInvitationsQuery = z.infer<typeof listInvitationsQuerySchema>;
+
+const isoDateTime = z.string().datetime({ offset: true });
+
+/** Never carries the token or its hash (ADR-026 §6, §13). */
+export const invitationDtoSchema = z
+  .object({
+    id: uuid,
+    email: z.string(),
+    displayName: z.string().nullable(),
+    role: z.enum(ROLES),
+    status: invitationStatusSchema,
+    blockedReason: z.enum(INVITATION_BLOCKED_REASONS).nullable(),
+    invitedBy: z.object({ id: uuid, displayName: z.string() }).strict(),
+    createdAt: isoDateTime,
+    expiresAt: isoDateTime,
+    acceptedAt: isoDateTime.nullable(),
+    revokedAt: isoDateTime.nullable(),
+  })
+  .strict();
+export type InvitationDto = z.infer<typeof invitationDtoSchema>;
+
+/** Response of POST /members/invitations: the only response that ever contains the raw token (ADR-026 §3). */
+export interface CreateInvitationResponse {
+  invitation: InvitationDto;
+  token: string;
+}
+
+export const previewInvitationRequestSchema = z.object({ token: invitationTokenSchema }).strict();
+export type PreviewInvitationRequest = z.infer<typeof previewInvitationRequestSchema>;
+
+export const invitationPreviewDtoSchema = z
+  .object({ email: z.string(), displayName: z.string().nullable(), role: z.enum(ROLES), expiresAt: isoDateTime })
+  .strict();
+export type InvitationPreviewDto = z.infer<typeof invitationPreviewDtoSchema>;
+
+export const acceptInvitationRequestSchema = z
+  .object({ token: invitationTokenSchema, displayName: displayNameSchema, password: passwordSchema })
+  .strict();
+export type AcceptInvitationRequest = z.infer<typeof acceptInvitationRequestSchema>;
+
+/** No session is created on acceptance (ADR-026 §7, owner decision 4). */
+export interface AcceptInvitationResponse {
+  email: string;
+}
+
 // ---------- Projects ----------
 export interface RepositoryMetadata {
   provider: 'github' | 'gitlab' | 'bitbucket' | 'other';

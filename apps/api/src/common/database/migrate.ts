@@ -3,6 +3,7 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
 import { loadConfig } from '../config/config';
+import { migrationErrorMessage } from './migration-error';
 
 /** Applies reviewed SQL migrations from apps/api/drizzle. Never drops or resets data. */
 async function main(): Promise<void> {
@@ -17,6 +18,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  console.error('Migration failed:', err instanceof Error ? err.message : err);
+  console.error('Migration failed:', migrationErrorMessage(err));
   process.exit(1);
 });

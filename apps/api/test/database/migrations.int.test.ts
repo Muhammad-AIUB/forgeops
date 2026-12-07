@@ -6,6 +6,7 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { inject } from 'vitest';
+import { migrationErrorMessage } from '../../src/common/database/migration-error';
 
 const MIGRATIONS = path.resolve(__dirname, '../../drizzle');
 
@@ -46,6 +47,7 @@ describe('database migrations', () => {
       'notifications',
       'projects',
       'sessions',
+      'user_invitations',
       'users',
       'workflow_versions',
       'workflows',
@@ -61,6 +63,24 @@ describe('database migrations', () => {
     await reference.end();
     const actual = (await pool.query(q)).rows;
     expect(actual).toEqual(expected);
+  });
+
+  it('produces the same Identity constraints and indexes as the module schemas (ADR-026)', async () => {
+    const reference = new Client({ connectionString: inject('databaseUrl') });
+    await reference.connect();
+    const constraints = `select conrelid::regclass::text as table_name, conname, pg_get_constraintdef(oid) as def from pg_constraint
+                         where conrelid in ('users'::regclass, 'user_invitations'::regclass) order by 1, 2`;
+    const indexes = `select tablename, indexname, indexdef from pg_indexes where tablename in ('users', 'user_invitations') order by 1, 2`;
+    const expected = { constraints: (await reference.query(constraints)).rows, indexes: (await reference.query(indexes)).rows };
+    await reference.end();
+    const actual = { constraints: (await pool.query(constraints)).rows, indexes: (await pool.query(indexes)).rows };
+    expect(actual).toEqual(expected);
+    expect(actual.constraints.map((c: { conname: string }) => c.conname)).toEqual(
+      expect.arrayContaining(['users_email_normalized_check', 'user_invitations_email_normalized_check']),
+    );
+    expect(actual.indexes.map((i: { indexname: string }) => i.indexname)).toEqual(
+      expect.arrayContaining(['user_invitations_open_email_idx', 'user_invitations_invited_by_user_id_idx']),
+    );
   });
 
   it('installs the append-only and immutability guards', async () => {
@@ -250,5 +270,86 @@ describe('approval signal outbox migration on an existing database', () => {
     );
     const index = await pool.query(`select 1 from pg_indexes where indexname = 'approval_requests_signal_pending_idx'`);
     expect(index.rowCount).toBe(1);
+  });
+});
+
+/**
+ * ADR-026 §12 preflight: 0005 refuses to run while any users.email is not normalised. The migrator applies every
+ * pending migration in one transaction, so the failure leaves no table, no constraint, unchanged rows and no record of
+ * the migration. The message carries only the count, never an address.
+ */
+describe('ADR-026 user_invitations migration preflight', () => {
+  const BEFORE_0005 = [
+    '0000_initial_schema',
+    '0001_db_guards',
+    '0002_draft_revision',
+    '0003_approval_decision_signal_outbox',
+    '0004_approval_signal_last_error',
+  ];
+  const BAD_EMAILS = [' Padded@example.test', 'MiXeD@example.test'];
+  let pool: Pool;
+  let oldFolder: string;
+
+  beforeAll(async () => {
+    pool = await freshDatabase('forgeops_migration_preflight_0005');
+    oldFolder = migrationsUpTo(BEFORE_0005);
+  });
+  afterAll(async () => {
+    await pool.end();
+    rmSync(oldFolder, { recursive: true, force: true });
+  });
+
+  const state = async () => ({
+    table: (await pool.query(`select to_regclass('public.user_invitations') as t`)).rows[0].t,
+    check: (await pool.query(`select count(*)::int as n from pg_constraint where conname = 'users_email_normalized_check'`)).rows[0].n,
+    applied: (await pool.query(`select count(*)::int as n from drizzle.__drizzle_migrations`)).rows[0].n,
+    emails: (await pool.query(`select email from users order by email`)).rows.map((r: { email: string }) => r.email),
+  });
+
+  it('fails with a count-only message and changes nothing, then succeeds once the rows are fixed by hand', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: oldFolder });
+    for (const email of ['ok@example.test', ...BAD_EMAILS]) {
+      await pool.query(`insert into users (email, display_name, password_hash, role) values ($1, 'X', 'hash', 'OPERATOR')`, [email]);
+    }
+    const before = await state();
+    expect(before).toMatchObject({ table: null, check: 0, applied: 5 });
+
+    const error = await migrate(drizzle(pool), { migrationsFolder: MIGRATIONS }).then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+    expect(error).toBeDefined();
+    const message = migrationErrorMessage(error);
+    expect(message).toBe('ADR-026 preflight failed: 2 users have a non-normalised email. No changes were made.');
+    for (const email of BAD_EMAILS) {
+      expect(message.toLowerCase()).not.toContain(email.trim().toLowerCase());
+    }
+
+    // Nothing changed: no table, no constraint, the same rows, and 0005 is not recorded as applied.
+    expect(await state()).toEqual(before);
+
+    // The owner fixes the rows (a separate, manual step; never done by the migration), then the migration runs.
+    await pool.query(`update users set email = lower(btrim(email)) where email <> lower(btrim(email))`);
+    await migrate(drizzle(pool), { migrationsFolder: MIGRATIONS });
+    expect(await state()).toEqual({
+      table: 'user_invitations',
+      check: 1,
+      applied: 6,
+      emails: ['mixed@example.test', 'ok@example.test', 'padded@example.test'],
+    });
+  });
+
+  it('runs on an existing database whose emails are already normalised, without touching its rows', async () => {
+    const upgrade = await freshDatabase('forgeops_migration_upgrade_0005');
+    try {
+      await migrate(drizzle(upgrade), { migrationsFolder: oldFolder });
+      await upgrade.query(`insert into users (email, display_name, password_hash, role) values ('kept@example.test', 'Kept', 'hash', 'OWNER')`);
+      const before = (await upgrade.query(`select * from users`)).rows;
+      await migrate(drizzle(upgrade), { migrationsFolder: MIGRATIONS });
+      expect((await upgrade.query(`select * from users`)).rows).toEqual(before);
+      expect((await upgrade.query(`select count(*)::int as n from user_invitations`)).rows[0].n).toBe(0);
+    } finally {
+      await upgrade.end();
+    }
   });
 });

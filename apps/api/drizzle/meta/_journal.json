@@ -36,6 +36,13 @@
       "when": 1796072511749,
       "tag": "0004_approval_signal_last_error",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796680381586,
+      "tag": "0005_user_invitations",
+      "breakpoints": true
     }
   ]
 }

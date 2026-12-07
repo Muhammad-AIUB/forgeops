@@ -11,8 +11,9 @@ logical data ownership per business module.
 ## 2. Data Ownership
 
 ### Identity Module
-- users
+- users (`users_email_normalized_check`: emails are stored trimmed and lower-cased, ADR-026 §2.1)
 - sessions
+- user_invitations (ADR-026 §2: token hash only; status derived from `accepted_at`, `revoked_at` and `expires_at`, never stored; at most one open invitation per email)
 
 ### Workflow Module
 - workflows
