@@ -24,6 +24,10 @@ const configSchema = z.object({
   SESSION_IDLE_MINUTES: z.coerce.number().int().min(1).default(30),
   SESSION_ABSOLUTE_HOURS: z.coerce.number().int().min(1).default(12),
   LOGIN_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(5),
+  /** Invitation lifetime in hours (ADR-026 §5): 1 hour to 7 days. */
+  INVITATION_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(72),
+  /** Workspace-wide cap on PENDING invitations (ADR-026 §8, §8.1). */
+  INVITATION_MAX_PENDING: z.coerce.number().int().min(1).default(50),
   TEMPORAL_ADDRESS: z.string().default('localhost:7233'),
   TEMPORAL_NAMESPACE: z.string().default('default'),
   /** TLS to the Temporal frontend. Required for any Temporal service reached over a network (e.g. Temporal Cloud). */

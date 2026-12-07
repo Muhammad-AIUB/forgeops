@@ -4,6 +4,8 @@ import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { CsrfGuard } from './csrf.guard';
 import { IdentityDirectoryService } from './identity-directory.service';
+import { InvitationsController } from './invitations.controller';
+import { InvitationsService } from './invitations.service';
 import { LoginThrottlerGuard } from './login-throttler.guard';
 import { MembersController } from './members.controller';
 import { MembersService } from './members.service';
@@ -19,10 +21,11 @@ import { SessionsService } from './sessions.service';
  */
 @Global()
 @Module({
-  controllers: [AuthController, MembersController],
+  controllers: [AuthController, MembersController, InvitationsController],
   providers: [
     AuthService,
     MembersService,
+    InvitationsService,
     PasswordService,
     SessionsService,
     IdentityDirectoryService,
