@@ -11,6 +11,7 @@ import { configureApp } from './bootstrap';
 import { loadConfig } from './common/config/config';
 import { PG_POOL } from './common/database/database.module';
 import { ApprovalsService } from './modules/approvals/approvals.service';
+import { restoreApiUrl } from './vercel-routing';
 
 /**
  * Vercel Function entry point for the HTTP API (not the Control Plane Worker).
@@ -129,6 +130,8 @@ export function createVercelHandler(
   });
 
   async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // Undo the vercel.json rewrite (see vercel-routing.ts) before Express copies `req.url` into `originalUrl`.
+    req.url = restoreApiUrl(req.url ?? '/');
     let state: InstanceState;
     try {
       state = await getInstance();
@@ -182,5 +185,5 @@ function sendUnavailable(res: ServerResponse): void {
   res.end(JSON.stringify(body));
 }
 
-/** The function handler Vercel invokes (through `api/[...path].js`). */
+/** The function handler Vercel invokes (through `api/index.js`, reached by the `/api/(.*)` rewrite in vercel.json). */
 export const handler: VercelHandler = createVercelHandler();

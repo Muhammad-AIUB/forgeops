@@ -9,7 +9,7 @@
 | Component | State | Detail |
 |---|---|---|
 | Web SPA (`apps/web`) | **Ready** (config + local build) | Static build, SPA fallback that never matches `/api/*`, security headers, immutable asset caching. |
-| HTTP API (`apps/api`) as a Vercel Function | **Ready for a preview** (entry point written; verified locally only) | One catch-all function, same origin as the SPA. It is a Temporal *client* only. |
+| HTTP API (`apps/api`) as a Vercel Function | **Ready for a preview** (entry point written; verified locally only) | One function (`api/index.js`) that every `/api/*` path reaches through a rewrite (§2.1), same origin as the SPA. It is a Temporal *client* only. |
 | PostgreSQL | **Blocked until provisioned** | A reachable, TLS, preferably pooled PostgreSQL is required. Not provisioned here. |
 | Temporal | **Blocked** | No $0, card-free option exists ([`DEPLOYMENT_ARCHITECTURE.md`](DEPLOYMENT_ARCHITECTURE.md) §4). Not available from this repository. |
 | Control Plane Worker | **Blocked, cannot run on Vercel Functions** | Long-running Temporal poller plus a 15 s tick; needs an always-on host (§7). |
@@ -22,7 +22,7 @@ Consequence: with only the web app and the API on Vercel, a user can load the SP
 ```
 Browser ──HTTPS──▶ Vercel project (Root Directory = repository root)
                      ├─ static SPA        apps/web/dist
-                     └─ /api/*  ──▶ Function  api/[...path].js ──▶ apps/api/dist/vercel.js (NestJS, same code as main.ts)
+                     └─ /api/*  ──rewrite──▶ Function  api/index.js ──▶ apps/api/dist/vercel.js (NestJS, same code as main.ts)
                                          │ TLS                    │ TLS + API key (client only)
                                          ▼                        ▼
                                     PostgreSQL               Temporal (separate hosting)
@@ -30,13 +30,31 @@ Browser ──HTTPS──▶ Vercel project (Root Directory = repository root)
 
 The SPA and the API are **one deployment on one origin**, so the session and CSRF cookies are first-party and `SameSite=Strict` keeps working (ADR-010). There is no cross-project proxy and no CORS.
 
-Request routing (Vercel resolves the filesystem first, then rewrites):
+Request routing (Vercel resolves the filesystem first, then the rewrites in order):
 
 1. A static file in `apps/web/dist` (for example `/assets/index-….js`) is served directly.
-2. `/api/*` matches the catch-all function file `api/[...path].js`. Nest receives the original path (`/api/v1/...`), which its global prefix expects.
+2. `/api/<rest>`, at any depth, matches the first rewrite, `{ "source": "/api/(.*)", "destination": "/api/index?__forgeops_api_path=$1" }`, which sends it to the only function, `api/index.js`. Before NestJS sees the request, the handler restores the original URL (`/api/<rest>` plus the original query string) and removes `__forgeops_api_path` (`apps/api/src/vercel-routing.ts`, §2.1). Method, headers, cookies and body are not touched by a rewrite.
 3. Any other path is rewritten to `/index.html` (React Router client routes). The rewrite source `/((?!api/).*)` **cannot match `/api/*`**, so the SPA fallback never swallows an API request, including a mistyped one (which gets the API's JSON 404).
 
-`apps/web/vercel.json` is kept unchanged. It is the **web-only** configuration (Root Directory `apps/web`) for a static preview with no API. A unit test requires that its rewrites and headers stay identical to the root `vercel.json`.
+`apps/web/vercel.json` is kept unchanged. It is the **web-only** configuration (Root Directory `apps/web`) for a static preview with no API, so it has no API rewrite. A unit test requires that its SPA fallback and headers stay identical to the root `vercel.json`, and that the root adds only the API rewrite.
+
+### 2.1 Why a rewrite, and not a `[...path].js` file
+
+The first preview deployment used a function file named `api/[...path].js`, on the assumption that it was a catch-all. It is not, in a project with `framework: null`: `[...name]` catch-all segments are a Next.js routing feature. Vercel's route generator for `api/` files (`packages/fs-detectors/src/detect-builders.ts` in the `vercel/vercel` repository) turns **every** bracketed segment into a single-segment match, `([^/]+)`. That is exactly what the deployment showed: `/api/test` reached NestJS (JSON 404), while `/api/test/nested`, `/api/v1/health`, `/api/v1/ready` and `/api/v1/auth/csrf` got Vercel's own 404.
+
+The fix routes all of `/api/*` to one plain function file with a rewrite. One question was left open by Vercel's documentation: **which URL does a function see after a rewrite**, the original one or the destination? The docs do not say, and it could not be observed without a deployment. The design therefore does not depend on the answer:
+
+- The rewrite carries the path below `/api/` in its own query parameter, `__forgeops_api_path`.
+- `restoreApiUrl` (run on every request, before Express copies `req.url` into `originalUrl`):
+  - if the path is already the original (anything but `/api`, `/api/index`), it only removes the parameter, so a value a client adds cannot switch the route;
+  - if the path is the function's own, it rebuilds `/api/<value>`;
+  - every other query parameter is kept byte for byte, in order; a URL without the parameter (local server, tests) is untouched;
+  - dot segments, empty segments, backslash, NUL, `?`, `#`, invalid percent-encoding, or the parameter given twice are not guessed at: the request goes to the bare `/api`, which has no route, so the API answers its JSON 404.
+- Choosing a path through the parameter grants nothing a client could not get by requesting that path directly. Authentication, CSRF and RBAC run in NestJS on the restored URL as before.
+
+Unit tests apply the real `vercel.json` rewrite to a set of URLs (nested paths, trailing slash, encoded characters, query strings with empty and valueless parameters) and check that the original URL is restored from every delivery form the documentation leaves possible: the original URL with or without the parameter, and the destination URL with the original query before or after it, with the captured path raw or percent-encoded. Integration tests send those forms through the real handler and NestJS against PostgreSQL.
+
+**Still to confirm on a preview (§9):** that Vercel keeps the original query string on a rewrite (the documentation does not say; every delivery form above assumes it does), and the result of the checks in the preview checklist. A path segment that itself contains an encoded `/` (`%2F`) or `&` (`%26`) may not survive the trip through the query parameter; no ForgeOps route uses such segments.
 
 ## 3. Vercel project settings
 
@@ -46,11 +64,11 @@ Committed in the root [`vercel.json`](../vercel.json); set the rest in the dashb
 |---|---|---|
 | Root Directory | `.` (repository root) | Dashboard |
 | Framework Preset | Other (`framework: null`) | `vercel.json` |
-| Install Command | `npm ci` | `vercel.json` |
+| Install Command | `npm ci --include=dev` | `vercel.json` |
 | Build Command | `npm run build -w @forgeops/contracts && npm run build -w @forgeops/api && npm run build -w @forgeops/web` | `vercel.json` |
 | Output Directory | `apps/web/dist` | `vercel.json` |
 | Node.js Version | `24.x` (the repository pins it in root and workspace `engines`; set the project value as well so both agree) | Dashboard |
-| Function max duration | 30 s for `api/*.js` | `vercel.json` |
+| Function max duration | 30 s for `api/*.js` (matches the one function file, `api/index.js`; a unit test checks it) | `vercel.json` |
 | Function region | The region closest to the database (not set in `vercel.json`; it depends on the provider the owner picks) | Dashboard |
 | Include files outside Root Directory | Not needed (Root Directory is the repository root) | — |
 
@@ -96,7 +114,7 @@ The web app needs **no variable**. It calls `/api/v1/...` with relative URLs and
 
 ## 5. Serverless behaviour of the entry point
 
-Implemented in [`apps/api/src/vercel.ts`](../apps/api/src/vercel.ts), with the shim in [`api/[...path].js`](../api/[...path].js). It is a composition root like `main.ts`: same `AppModule`, same `configureApp` pipeline (body limit, cookies, security headers, trust proxy, global prefix). **Authentication, cookies, CSRF, RBAC and the API contracts are untouched.**
+Implemented in [`apps/api/src/vercel.ts`](../apps/api/src/vercel.ts), with the shim in [`api/index.js`](../api/index.js) and the URL restoration in [`apps/api/src/vercel-routing.ts`](../apps/api/src/vercel-routing.ts) (§2.1). It is a composition root like `main.ts`: same `AppModule`, same `configureApp` pipeline (body limit, cookies, security headers, trust proxy, global prefix). **Authentication, cookies, CSRF, RBAC and the API contracts are untouched.**
 
 - **Initialisation.** Nest starts once per function instance, on the first request. The promise is cached, so concurrent cold-start requests share one start. A failed start (for example an invalid variable) is **not** cached: that request gets `503` in the standard error envelope (`API_UNAVAILABLE`, no internal detail) and the next request retries. `abortOnError: false` makes a failed start reject instead of calling `process.exit(1)`. Start-up errors are logged by message only; configuration errors name the variable, never its value.
 - **No worker.** The entry point calls `init()`, never `listen()`, and imports nothing from `orchestration/worker/`, `@temporalio/worker` or the Worker Runtime. A unit test walks the import graph and fails if that changes (ADR-021: never merge the Control Plane Worker into another process without a security analysis).
@@ -172,7 +190,7 @@ Run on Node.js 24.23.0 (the repository pin; the default shell here is 20.20, so 
 | Integration tests for the entry point against a PostgreSQL container (`apps/api/test/vercel`, 21 tests in 3 files: handler 6, approval signal delivery 8 (§5.1), runtime and connections 7 (§5.2, §5.3)) | Pass |
 | Complete suite, `npm test` at the repository root on Node 24.23.0, run in the foreground with the exit code written to the log by the shell: **exit 0**. Contracts 26/26, API 556/556 (38 files), web 60/60, worker-runtime 79/79; 721 tests, 0 failures. (Error and warning lines in the log come from tests that inject failures on purpose.) | Pass |
 | `npm run typecheck`, `npm run lint` (all workspaces and the root), `npm run build` | Exit 0 each |
-| Compiled `dist` + the real `api/[...path].js` shim behind a local harness that emulates Vercel's routing order using the real `vercel.json` rewrite (13 checks) | Pass |
+| Compiled `dist` + the former `api/[...path].js` shim behind a local harness that emulates Vercel's routing order using the real `vercel.json` rewrite (13 checks). Earlier run; that harness assumed `[...path]` was a catch-all, which the first deployment disproved (§2.1). | Pass (superseded) |
 | `@vercel/nft` trace of the shim (the file tracer Vercel uses) | 1,864 files, about 10 MB, includes `apps/api/dist/vercel.js`; contains no `@temporalio/worker`, no `control-plane-worker`, no Worker Runtime. Only Nest's optional, uninstalled packages (`@nestjs/microservices`, `@nestjs/websockets`) are unresolved. The lockfile includes `@node-rs/argon2-linux-x64-gnu`. |
 
 What those checks cover: the HTTP pipeline behind the entry point is unchanged (security headers, error envelope, `Secure; HttpOnly; SameSite=Strict` session cookie, non-HttpOnly CSRF cookie, 403 without or with a wrong CSRF header, generic 401 for a bad password, session across requests, logout); one initialisation under concurrent cold-start requests; `503` then recovery after a failed start; production refuses to start without `COOKIE_SECURE`; SPA client routes return `index.html`; `/api/*` never does.
@@ -183,7 +201,7 @@ What those checks cover: the HTTP pipeline behind the entry point is unchanged (
 
 **Not verified on Vercel** (needs a first preview deployment, or at minimum a successful `vercel build` followed by `vercel deploy --prebuilt` of a preview; no Vercel login exists on this machine):
 
-1. That the catch-all file `api/[...path].js` receives the original `/api/v1/...` URL.
+1. That every nested `/api/*` path reaches `api/index.js` through the rewrite, and that Vercel keeps the original query string (§2.1). The handler restores the URL whichever form Vercel delivers; the query string is the one assumption.
 2. That Vercel's request and response helpers do not interfere with Express's `res.json`/`res.status`.
 3. The function bundle on Linux, and the Node.js 24 runtime selection.
 4. `waitUntil` and `attachDatabasePool` behaviour, cold-start time and memory.
@@ -194,6 +212,6 @@ What those checks cover: the HTTP pipeline behind the entry point is unchanged (
 
 1. `npx vercel login`, then `npx vercel link` at the repository root; confirm the settings in §3.
 2. Add the variables in §4.1 to the **Preview** scope with a throwaway database; run migrations against it (§8).
-3. Deploy a preview. Check, in this order: `/` and `/workflows/anything` return the SPA; `GET /api/v1/health` returns `{"status":"ok"}` as JSON; `GET /api/v1/nope` returns the JSON 404, not the SPA; sign in and out in the browser (cookies `Secure; HttpOnly; SameSite=Strict`); a POST without the CSRF header is refused; the function logs show no secrets.
+3. Deploy a preview. Check, in this order: `/` and `/workflows/anything` return the SPA; `GET /api/v1/health` returns `{"status":"ok"}` as JSON; `GET /api/v1/ready` returns JSON (503 `not_ready` without Temporal); `GET /api/v1/auth/csrf` returns a token and sets the CSRF cookie; `GET /api/v1/nope` and `GET /api/test/nested` return the API's JSON 404, not Vercel's 404 page and not the SPA; with a session, `GET /api/v1/projects?pageSize=1` returns `"pageSize":1` and `?pageSize=500` returns 400 `VALIDATION_FAILED` (proves the query string arrives); the function logs show `__forgeops_api_path` nowhere in request URLs; sign in and out in the browser (cookies `Secure; HttpOnly; SameSite=Strict`); a POST without the CSRF header is refused; the function logs show no secrets.
 4. Expect `GET /api/v1/ready` to be 503 until Temporal is reachable. That is correct.
 5. Record each result as PASS / FAIL / BLOCKED with evidence ([`PRODUCTION_DEPLOYMENT.md`](PRODUCTION_DEPLOYMENT.md) §5).

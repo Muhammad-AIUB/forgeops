@@ -1,13 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "installCommand": "npm ci",
+  "installCommand":  "npm ci --include=dev",
   "buildCommand": "npm run build -w @forgeops/contracts && npm run build -w @forgeops/api && npm run build -w @forgeops/web",
   "outputDirectory": "apps/web/dist",
   "functions": {
     "api/*.js": { "maxDuration": 30 }
   },
   "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index?__forgeops_api_path=$1" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ],
   "headers": [
