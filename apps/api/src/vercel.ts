@@ -91,6 +91,10 @@ export function createVercelHandler(
     try {
       configureApp(app);
       await app.init();
+      // `bufferLogs` queues every Nest Logger call until the buffer is flushed, and Nest flushes it only inside
+      // `listen()`, which a function never calls. Without this, start-up logs and every later application log
+      // (the exception filter's "Unhandled error" included) would stay in memory and never be written.
+      app.flushLogs();
       const pool = app.get<Pool>(PG_POOL, { strict: false });
       // An idle client that the server drops (Neon scale-to-zero, a pooler restart) emits 'error' on the pool;
       // unhandled, that would crash the instance.
