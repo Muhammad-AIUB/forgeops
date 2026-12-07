@@ -1,0 +1,19 @@
+# Files the Vercel CLI must never upload (`vercel deploy` uploads the working directory and does not read
+# .gitignore). Patterns follow .gitignore syntax; a pattern without a leading slash matches at any depth.
+# Verify with `vercel deploy --dry --json` after changing this file.
+
+# Secrets and local environment files
+.secrets
+.env
+.env.*
+*.pem
+
+# Local-only material, not used by the build
+ARCHITECTURE_DECISIONS.md
+.claude
+smoke-tests
+
+# Local dependencies and build outputs: the Vercel install and build command recreate them
+node_modules
+dist
+test-results
