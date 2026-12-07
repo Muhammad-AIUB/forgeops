@@ -27,6 +27,22 @@ describe('LoginPage', () => {
     expect(screen.getByText('Enter a valid email address.')).toBeInTheDocument();
   });
 
+  it('toggles password visibility without changing the typed value', async () => {
+    mockApi(signedOut);
+    renderApp('/login');
+    const user = userEvent.setup();
+    const password = await screen.findByLabelText(/password/i);
+    await user.type(password, 'secret-value');
+    expect(password).toHaveAttribute('type', 'password');
+
+    await user.click(screen.getByRole('button', { name: 'Show' }));
+    expect(password).toHaveAttribute('type', 'text');
+    expect(password).toHaveValue('secret-value');
+
+    await user.click(screen.getByRole('button', { name: 'Hide' }));
+    expect(password).toHaveAttribute('type', 'password');
+  });
+
   it('shows a generic error on bad credentials and clears the password', async () => {
     const mock = mockApi({ ...signedOut, 'POST /auth/login': apiError(401, 'INVALID_CREDENTIALS', 'Unknown user owner@example.test') });
     renderApp('/login');
