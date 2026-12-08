@@ -1,6 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Navigate, useLocation, useNavigate } from 'react-router';
+import { Navigate, useLocation } from 'react-router';
 import type { LoginRequest, MeDto, Permission } from '@forgeops/contracts';
 import { api, isApiError, resetCsrfToken, setUnauthorizedHandler } from '../lib/api';
 import { keys } from '../api/queries';
@@ -13,9 +13,20 @@ interface AuthContextValue {
   can: (permission: Permission) => boolean;
   login: (body: LoginRequest) => Promise<MeDto>;
   logout: () => Promise<void>;
+  /** Why the session ended in this tab (null: it never existed). RequireAuth hands it to the sign-in page. */
+  endedReason: LoginNotice | null;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+
+/** Why the user was sent to the sign-in page; handed over in router state, never in the URL. */
+export type LoginNotice = 'session-expired' | 'signed-out';
+
+export interface LoginRouteState {
+  notice?: LoginNotice;
+  /** Email pre-filled after accepting an invitation (ADR-026 §7). */
+  email?: string;
+}
 
 async function fetchMe(signal: AbortSignal): Promise<MeDto | null> {
   try {
@@ -28,22 +39,20 @@ async function fetchMe(signal: AbortSignal): Promise<MeDto | null> {
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const qc = useQueryClient();
-  const navigate = useNavigate();
   const location = useLocation();
+  const [endedReason, setEndedReason] = useState<LoginNotice | null>(null);
   const meQuery = useQuery({ queryKey: keys.me, queryFn: ({ signal }) => fetchMe(signal), retry: false, staleTime: 60_000 });
 
-  // A 401 from any request means the session ended: clear cached data and go to login.
+  // A 401 from any request means the session ended: clear cached data. RequireAuth then sends the user to sign in
+  // (one redirect, from the router's own location, so ?next= and the notice are never lost to a competing navigation).
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      setEndedReason('session-expired');
       qc.setQueryData(keys.me, null);
       qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
-      const { pathname, search } = window.location;
-      if (!pathname.startsWith('/login')) {
-        navigate(`/login?next=${encodeURIComponent(pathname + search)}`, { replace: true });
-      }
     });
     return () => setUnauthorizedHandler(null);
-  }, [qc, navigate]);
+  }, [qc]);
 
   const me = meQuery.data ?? null;
   const can = useCallback((p: Permission) => !!me?.permissions.includes(p), [me]);
@@ -51,6 +60,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = useCallback(
     async (body: LoginRequest) => {
       const result = await api.post<MeDto>('/auth/login', body, { skipAuthRedirect: true });
+      setEndedReason(null);
       qc.setQueryData(keys.me, result);
       return result;
     },
@@ -61,14 +71,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       await api.post<void>('/auth/logout', undefined, { skipAuthRedirect: true });
     } finally {
+      // RequireAuth performs the redirect to /login (without ?next=) once the session is gone.
+      setEndedReason('signed-out');
       resetCsrfToken();
       qc.clear();
       qc.setQueryData(keys.me, null);
-      navigate('/login', { replace: true });
     }
-  }, [qc, navigate]);
+  }, [qc]);
 
-  const value = useMemo<AuthContextValue>(() => ({ me, can, login, logout }), [me, can, login, logout]);
+  const value = useMemo<AuthContextValue>(() => ({ me, can, login, logout, endedReason }), [me, can, login, logout, endedReason]);
 
   if (meQuery.isPending) {
     return (
@@ -102,11 +113,14 @@ export function useMe(): MeDto {
 }
 
 export function RequireAuth({ children }: { children: ReactNode }) {
-  const { me } = useAuth();
+  const { me, endedReason } = useAuth();
   const location = useLocation();
   if (!me) {
+    const state: LoginRouteState | undefined = endedReason ? { notice: endedReason } : undefined;
     const next = location.pathname + location.search;
-    return <Navigate to={next === '/' ? '/login' : `/login?next=${encodeURIComponent(next)}`} replace />;
+    // After signing out, start fresh at the dashboard; otherwise come back to where the user was.
+    const to = endedReason === 'signed-out' || next === '/' ? '/login' : `/login?next=${encodeURIComponent(next)}`;
+    return <Navigate to={to} replace state={state} />;
   }
   return <>{children}</>;
 }

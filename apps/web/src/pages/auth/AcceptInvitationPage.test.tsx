@@ -213,6 +213,48 @@ describe('AcceptInvitationPage (/invite)', () => {
     await waitFor(() => expect(mock.callsTo('POST', '/auth/invitations/accept')).toHaveLength(2));
   });
 
+  it('accept: a temporary database failure shows a fixed message, never the server text', async () => {
+    mockApi({
+      'POST /auth/invitations/preview': preview,
+      'POST /auth/invitations/accept': apiError(503, 'DATABASE_UNAVAILABLE', 'connect ECONNREFUSED 10.0.0.5:5432'),
+    });
+    openInviteLink();
+    const user = userEvent.setup();
+    await screen.findByLabelText(/Display name/);
+    await fillForm(user);
+    await user.click(screen.getByRole('button', { name: 'Create account' }));
+    expect(await screen.findByText(/Nothing was changed. Try again in a moment/)).toBeInTheDocument();
+    expect(screen.queryByText(/ECONNREFUSED/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/^Password/)).toHaveValue(PASSWORD);
+  });
+
+  it('preview: rate limiting shows its own state with a retry', async () => {
+    let calls = 0;
+    mockApi({ 'POST /auth/invitations/preview': () => (++calls === 1 ? apiError(429, 'RATE_LIMITED', 'Too many requests.') : preview) });
+    openInviteLink();
+    expect(await screen.findByRole('heading', { name: 'Too many attempts' })).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('heading', { name: 'Accept your invitation' })).toBeInTheDocument();
+  });
+
+  it('toggles the visibility of the password and its confirmation independently', async () => {
+    mockApi({ 'POST /auth/invitations/preview': preview });
+    openInviteLink();
+    const user = userEvent.setup();
+    await screen.findByLabelText(/Display name/);
+    await fillForm(user);
+    const password = screen.getByLabelText(/^Password/);
+    const confirm = screen.getByLabelText(/Confirm password/);
+    await user.click(screen.getByRole('button', { name: 'Show password' }));
+    expect(password).toHaveAttribute('type', 'text');
+    expect(confirm).toHaveAttribute('type', 'password');
+    await user.click(screen.getByRole('button', { name: 'Show password confirmation' }));
+    expect(confirm).toHaveAttribute('type', 'text');
+    expect(confirm).toHaveValue(PASSWORD);
+    // The toggles are plain buttons: they never submit the form.
+    expect(screen.getByRole('heading', { name: 'Accept your invitation' })).toBeInTheDocument();
+  });
+
   it('never writes the token to storage, the query cache, the title or the console', async () => {
     const setItem = vi.spyOn(Storage.prototype, 'setItem');
     const consoleSpies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) => vi.spyOn(console, m));

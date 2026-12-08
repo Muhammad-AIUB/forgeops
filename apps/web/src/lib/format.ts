@@ -100,9 +100,17 @@ export function pluralize(n: number, singular: string, plural = `${singular}s`):
   return `${formatNumber(n)} ${n === 1 ? singular : plural}`;
 }
 
-/** Only allow in-app relative redirects (prevents open redirects through ?next=). */
+/**
+ * Only allow in-app relative redirects (prevents open redirects through ?next=). Rejects protocol-relative paths,
+ * backslashes and control characters (browsers drop tab/newline from URLs, so "/\t/evil.example" would become
+ * "//evil.example"), overlong values, and the public auth pages themselves (/login, /invite).
+ */
 export function safeNextPath(next: string | null | undefined): string {
-  if (!next || !next.startsWith('/') || next.startsWith('//') || next.startsWith('/\\') || next.startsWith('/login')) return '/';
+  if (!next || next.length > 2048 || !next.startsWith('/') || next.startsWith('//')) return '/';
+  // eslint-disable-next-line no-control-regex
+  if (/[\\\u0000-\u001f\u007f]/.test(next)) return '/';
+  const pathname = next.split(/[?#]/, 1)[0]!.toLowerCase();
+  if (pathname === '/login' || pathname.startsWith('/login/') || pathname === '/invite' || pathname.startsWith('/invite/')) return '/';
   return next;
 }
 

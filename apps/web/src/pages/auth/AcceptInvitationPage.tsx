@@ -15,6 +15,7 @@ import {
 import { api, isApiError } from '../../lib/api';
 import { buttonClasses, Button } from '../../components/ui/Button';
 import { Field, Input } from '../../components/ui/Form';
+import { PasswordInput } from '../../components/ui/PasswordInput';
 import { InlineError } from '../../components/ui/States';
 import { Spinner } from '../../components/ui/Spinner';
 import { formatDateTime } from '../../lib/format';
@@ -32,6 +33,7 @@ const INVALID_MESSAGE = 'This invitation link is invalid or has expired. Ask you
 const EMAIL_TAKEN_MESSAGE = 'An account with this email already exists. Try signing in, or contact your workspace Owner.';
 const RATE_LIMITED_MESSAGE = 'Too many attempts with this invitation. Wait a few minutes, then try again.';
 const NETWORK_MESSAGE = 'Could not reach ForgeOps. Check your connection and try again.';
+const BUSY_MESSAGE = 'The invitation could not be processed right now. Nothing was changed. Try again in a moment.';
 
 type View =
   | { kind: 'loading' }
@@ -171,8 +173,9 @@ export function AcceptInvitationPage() {
       } else if (error.status === 0) {
         setFormError(NETWORK_MESSAGE);
       } else if (error.status === 503) {
-        // INVITATION_BUSY: rolled back, nothing changed; retrying is safe.
-        setFormError(error.message || 'The invitation could not be processed right now. Try again in a moment.');
+        // INVITATION_BUSY or a temporary database failure: rolled back, nothing changed; retrying is safe.
+        // A fixed message: the server text is never shown on this public page.
+        setFormError(BUSY_MESSAGE);
       } else {
         setFormError('Could not create your account. Try again.');
       }
@@ -294,10 +297,10 @@ export function AcceptInvitationPage() {
             </Field>
             <Field label="Password" required error={errors.password} hint="At least 12 characters.">
               {(p) => (
-                <Input
+                <PasswordInput
                   {...p}
+                  fieldName="password"
                   className="h-10! text-sm!"
-                  type="password"
                   name="new-password"
                   autoComplete="new-password"
                   value={password}
@@ -307,10 +310,10 @@ export function AcceptInvitationPage() {
             </Field>
             <Field label="Confirm password" required error={errors.confirm}>
               {(p) => (
-                <Input
+                <PasswordInput
                   {...p}
+                  fieldName="password confirmation"
                   className="h-10! text-sm!"
-                  type="password"
                   name="confirm-password"
                   autoComplete="new-password"
                   value={confirm}

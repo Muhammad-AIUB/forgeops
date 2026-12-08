@@ -47,11 +47,37 @@ describe('Feature 01 — authentication', () => {
     expect(JSON.stringify(rows)).not.toContain('nope-nope-nope');
   });
 
-  it('rejects login for a deactivated user', async () => {
+  it('rejects login for a deactivated user with the same generic error, creates no session and audits the reason', async () => {
     await createUser(ctx.pool, { email: 'gone@example.test', role: 'OPERATOR', active: false });
     const { agent, csrf } = await anonymous(ctx.app);
     const res = await agent.post('/api/v1/auth/login').set(CSRF_HEADER, csrf).send({ email: 'gone@example.test', password: TEST_PASSWORD });
     expect(res.status).toBe(401);
+    expect(res.body).toMatchObject({ code: 'INVALID_CREDENTIALS', message: 'Invalid email or password' });
+    expect(JSON.stringify(res.body)).not.toMatch(/inactive|deactivated/i);
+    expect(([] as string[]).concat(res.headers['set-cookie'] ?? []).some((c) => c.startsWith('forgeops_session='))).toBe(false);
+    const { rows: sessions } = await ctx.pool.query('select 1 from sessions');
+    expect(sessions).toHaveLength(0);
+    const { rows } = await ctx.pool.query(`select metadata from audit_events where action = 'auth.login'`);
+    expect(rows[0].metadata).toMatchObject({ reason: 'inactive' });
+  });
+
+  it('normalises the email (trim and case) and rejects malformed input with 400 before any lookup', async () => {
+    const { agent, csrf } = await anonymous(ctx.app);
+    const ok = await agent.post('/api/v1/auth/login').set(CSRF_HEADER, csrf).send({ email: '  Owner@Example.TEST  ', password: TEST_PASSWORD });
+    expect(ok.status).toBe(200);
+    expect(ok.body.email).toBe('owner@example.test');
+
+    for (const body of [
+      { email: 'not-an-email', password: TEST_PASSWORD },
+      { email: 'owner@example.test', password: '' },
+      { email: 'owner@example.test', password: 'x'.repeat(257) },
+      { email: 'owner@example.test', password: TEST_PASSWORD, role: 'OWNER' },
+    ]) {
+      const res = await agent.post('/api/v1/auth/login').set(CSRF_HEADER, csrf).send(body);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('VALIDATION_FAILED');
+      expect(JSON.stringify(res.body)).not.toContain(TEST_PASSWORD);
+    }
   });
 
   it('requires a matching CSRF token for state-changing requests', async () => {
@@ -74,10 +100,28 @@ describe('Feature 01 — authentication', () => {
     expect(typeof res.body.requestId).toBe('string');
   });
 
+  it('logout requires the CSRF header and a session', async () => {
+    const s = await login(ctx.app, 'owner@example.test');
+    const noCsrf = await s.agent.post('/api/v1/auth/logout');
+    expect(noCsrf.status).toBe(403);
+    expect(noCsrf.body.code).toBe('CSRF_INVALID');
+    await s.agent.get('/api/v1/auth/me').expect(200);
+
+    const { agent, csrf } = await anonymous(ctx.app);
+    await agent.post('/api/v1/auth/logout').set(CSRF_HEADER, csrf).expect(401);
+  });
+
   it('logout revokes the session server-side', async () => {
     const s = await login(ctx.app, 'owner@example.test');
     await s.agent.get('/api/v1/auth/me').expect(200);
-    await s.agent.post('/api/v1/auth/logout').set(CSRF_HEADER, s.csrf).expect(204);
+    const out = await s.agent.post('/api/v1/auth/logout').set(CSRF_HEADER, s.csrf).expect(204);
+    // The cookie is cleared with the attributes it was set with.
+    const cleared = ([] as string[]).concat(out.headers['set-cookie'] ?? []).find((c) => c.startsWith('forgeops_session='));
+    expect(cleared).toMatch(/^forgeops_session=;/);
+    expect(cleared).toMatch(/Expires=Thu, 01 Jan 1970/);
+    expect(cleared).toMatch(/HttpOnly/);
+    expect(cleared).toMatch(/SameSite=Strict/);
+    expect(cleared).toMatch(/Path=\//);
     await s.agent.get('/api/v1/auth/me').expect(401);
     const { rows } = await ctx.pool.query('select revoked_reason from sessions');
     expect(rows[0].revoked_reason).toBe('logout');
@@ -157,5 +201,17 @@ describe('Feature 01 — login rate limiting', () => {
     }
     expect(statuses.slice(0, 3)).toEqual([401, 401, 401]);
     expect(statuses.slice(3)).toEqual([429, 429]);
+  });
+
+  it('answers a blocked attempt with 429 RATE_LIMITED and a Retry-After hint, even with the correct password, and creates no session', async () => {
+    const { agent, csrf } = await anonymous(ctx.app);
+    const res = await agent.post('/api/v1/auth/login').set(CSRF_HEADER, csrf).send({ email: 'owner@example.test', password: TEST_PASSWORD });
+    expect(res.status).toBe(429);
+    expect(res.body.code).toBe('RATE_LIMITED');
+    // @nestjs/throttler names the header after the bucket that blocked (Retry-After-login).
+    const retryAfter = Object.entries(res.headers).find(([name]) => name.startsWith('retry-after'));
+    expect(Number(retryAfter?.[1])).toBeGreaterThan(0);
+    const { rows } = await ctx.pool.query('select 1 from sessions');
+    expect(rows).toHaveLength(0);
   });
 });

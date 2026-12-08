@@ -14,7 +14,7 @@ import {
   type UpdateProfileRequest,
 } from '@forgeops/contracts';
 import { APP_CONFIG, type AppConfig } from '../../common/config/config';
-import { csrfCookieOptions, sessionCookieOptions } from '../../common/auth/cookies';
+import { clearSessionCookieOptions, csrfCookieOptions, sessionCookieOptions } from '../../common/auth/cookies';
 import { CurrentUser, Public, ReqContext, type AuthedRequest } from '../../common/auth/decorators';
 import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
 import { ZodPipe } from '../../common/validation/zod.pipe';
@@ -56,7 +56,7 @@ export class AuthController {
   @HttpCode(204)
   async logout(@CurrentUser() user: AuthUser, @ReqContext() ctx: RequestContext, @Res({ passthrough: true }) res: Response): Promise<void> {
     await this.auth.logout(user, ctx);
-    res.clearCookie(SESSION_COOKIE, { path: '/' });
+    res.clearCookie(SESSION_COOKIE, clearSessionCookieOptions(this.config.COOKIE_SECURE));
   }
 
   @Get('me')
