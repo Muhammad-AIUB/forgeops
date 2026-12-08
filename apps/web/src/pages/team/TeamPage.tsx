@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { UserPlus, Users } from 'lucide-react';
+import { MailPlus, UserPlus, Users } from 'lucide-react';
 import { createMemberRequestSchema, ROLES, type Role, type UserDto } from '@forgeops/contracts';
 import { useCreateMember, useMembers, useSetMemberActive, useUpdateMember } from '../../api/queries';
 import { usePageMeta } from '../../app/page-meta';
@@ -17,9 +17,10 @@ import { EmptyState, ErrorState, InlineError } from '../../components/ui/States'
 import { DataTable, type Column } from '../../components/ui/Table';
 import { useToast } from '../../components/ui/Toast';
 import { DebouncedSearch } from '../../components/domain/DebouncedSearch';
+import { InvitationsPanel } from './InvitationsPanel';
+import { InviteMemberDialog, ROLE_LABEL } from './InviteMemberDialog';
 
 const PAGE_SIZE = 25;
-const ROLE_LABEL: Record<Role, string> = { OWNER: 'Owner', OPERATOR: 'Operator' };
 
 function AddMemberDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [form, setForm] = useState({ email: '', displayName: '', role: 'OPERATOR' as Role, initialPassword: '' });
@@ -56,8 +57,8 @@ function AddMemberDialog({ open, onClose }: { open: boolean; onClose: () => void
     <Dialog
       open={open}
       onClose={onClose}
-      title="Add member"
-      description="Creates an account with an initial password. The member should change it after first sign-in."
+      title="Add member directly"
+      description="Creates an account with an initial password that you choose and must share yourself. Prefer an invitation, so the member chooses their own password. The member should change this password after first sign-in."
       dismissible={!create.isPending}
       footer={
         <>
@@ -117,6 +118,7 @@ export function TeamPage() {
   const setActive = useSetMemberActive();
   const toast = useToast();
   const [addOpen, setAddOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
   const [roleChange, setRoleChange] = useState<{ user: UserDto; role: Role } | null>(null);
   const [activeChange, setActiveChange] = useState<UserDto | null>(null);
 
@@ -173,9 +175,14 @@ export function TeamPage() {
         title="Team"
         description="Members of this workspace and their roles."
         actions={
-          <Button variant="primary" icon={<UserPlus size={14} />} onClick={() => setAddOpen(true)}>
-            Add member
-          </Button>
+          <>
+            <Button icon={<UserPlus size={14} />} onClick={() => setAddOpen(true)}>
+              Add member directly
+            </Button>
+            <Button variant="primary" icon={<MailPlus size={14} />} onClick={() => setInviteOpen(true)}>
+              Invite member
+            </Button>
+          </>
         }
       />
       <div className="rounded-md border border-border bg-surface">
@@ -213,6 +220,9 @@ export function TeamPage() {
         )}
       </div>
 
+      <InvitationsPanel onInvite={() => setInviteOpen(true)} />
+
+      <InviteMemberDialog open={inviteOpen} onClose={() => setInviteOpen(false)} />
       <AddMemberDialog open={addOpen} onClose={() => setAddOpen(false)} />
 
       <ConfirmDialog

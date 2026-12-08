@@ -5,6 +5,7 @@ import { AuthProvider, RequireAuth } from '../auth/AuthProvider';
 import { RequirePermission } from '../auth/RequirePermission';
 import { AppLayout } from '../components/layout/AppLayout';
 import { LoginPage } from '../pages/auth/LoginPage';
+import { AcceptInvitationPage } from '../pages/auth/AcceptInvitationPage';
 import { DashboardPage } from '../pages/dashboard/DashboardPage';
 import { ProjectsListPage } from '../pages/projects/ProjectsListPage';
 import { ProjectDetailPage } from '../pages/projects/ProjectDetailPage';
@@ -30,6 +31,9 @@ function guard(permission: Permission, element: ReactNode) {
 
 /** Route table shared by the browser router and the tests' memory router. */
 export const routes: RouteObject[] = [
+  // Public invitation acceptance (ADR-026 §10). Outside AuthProvider: it needs no session, makes no /auth/me request
+  // and never changes an existing session.
+  { path: '/invite', element: <AcceptInvitationPage /> },
   {
     element: (
       <AuthProvider>

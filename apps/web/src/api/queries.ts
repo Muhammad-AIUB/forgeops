@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import {
   isTerminalExecutionStatus,
@@ -6,7 +7,11 @@ import {
   type ApprovalDto,
   type ApprovalStatus,
   type AuditEventDto,
+  type CreateInvitationRequest,
+  type CreateInvitationResponse,
   type CreateMemberRequest,
+  type InvitationDto,
+  type InvitationStatus,
   type CreateProjectRequest,
   type CreateWorkflowRequest,
   type DashboardSummaryDto,
@@ -65,6 +70,7 @@ export const keys = {
   health: ['system', 'health'] as const,
   info: ['system', 'info'] as const,
   members: (params?: object) => ['members', params ?? {}] as const,
+  invitations: (params?: object) => ['invitations', params ?? {}] as const,
 };
 
 type Params = Record<string, string | number | boolean | undefined>;
@@ -501,5 +507,47 @@ export function useSetMemberActive() {
   return useMutation({
     mutationFn: ({ id, active }: { id: string; active: boolean }) => api.post<UserDto>(`/members/${id}/${active ? 'reactivate' : 'deactivate'}`),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['members'] }),
+  });
+}
+
+// ---------- Invitations (ADR-026) ----------
+export interface InvitationListParams extends Params {
+  page: number;
+  pageSize: number;
+  status?: InvitationStatus;
+}
+
+export function useInvitations(params: InvitationListParams, enabled = true) {
+  return useQuery({
+    queryKey: keys.invitations(params),
+    queryFn: ({ signal }) => api.get<Page<InvitationDto>>('/members/invitations', params, { signal }),
+    placeholderData: keepPreviousData,
+    enabled,
+  });
+}
+
+/**
+ * Creates an invitation and returns the one-time token to the caller only. Deliberately not a `useMutation`: the
+ * mutation cache would keep the response (and its raw token) after the panel closes. The token must exist only in
+ * the invite panel's component state (ADR-026 §13).
+ */
+export function useCreateInvitation() {
+  const qc = useQueryClient();
+  return useCallback(
+    async (body: CreateInvitationRequest): Promise<CreateInvitationResponse> => {
+      const result = await api.post<CreateInvitationResponse>('/members/invitations', body);
+      void qc.invalidateQueries({ queryKey: ['invitations'] });
+      return result;
+    },
+    [qc],
+  );
+}
+
+export function useRevokeInvitation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.post<InvitationDto>(`/members/invitations/${id}/revoke`),
+    // Refresh on failure too: INVITATION_NOT_PENDING means the list is showing an outdated status.
+    onSettled: () => qc.invalidateQueries({ queryKey: ['invitations'] }),
   });
 }

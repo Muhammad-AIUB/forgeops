@@ -18,6 +18,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "node --env-file=.env dist/common/database/migrate.js",
     "db:seed": "node --env-file=.env dist/common/database/seed.js",
+    "invitations:purge": "node --env-file=.env dist/common/database/purge-invitations.js",
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
     "test:integration": "vitest run --project integration"
