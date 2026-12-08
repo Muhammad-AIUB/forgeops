@@ -9,12 +9,12 @@ test.describe('authentication', () => {
     await expect(page).toHaveURL(/\/login\?next=%2Fworkflows$/);
 
     await page.getByLabel('Email').fill(email);
-    await page.getByLabel('Password').fill(`not-the-password-${Date.now()}`);
+    await page.getByLabel('Password', { exact: true }).fill(`not-the-password-${Date.now()}`);
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page.getByText('Invalid email or password.')).toBeVisible();
-    await expect(page.getByLabel('Password')).toHaveValue('');
+    await expect(page.getByLabel('Password', { exact: true })).toHaveValue('');
 
-    await page.getByLabel('Password').fill(requireEnv('E2E_UI_MEMBER_PASSWORD'));
+    await page.getByLabel('Password', { exact: true }).fill(requireEnv('E2E_UI_MEMBER_PASSWORD'));
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/workflows$/);
     await expect(page.getByRole('heading', { level: 1, name: 'Workflows' })).toBeVisible();
