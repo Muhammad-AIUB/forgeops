@@ -7,7 +7,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -55,7 +55,9 @@ describe('restricted Worker Runtime launch (real process)', () => {
   let readAllow: string[];
 
   beforeAll(async () => {
-    dir = mkdtempSync(join(tmpdir(), 'forgeops-isolation-'));
+    // Real path: on macOS tmpdir() is under /var, a symlink to /private/var, and the permission model would need read
+    // access to /var itself to resolve the probe's path.
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'forgeops-isolation-')));
     probeDir = join(dir, 'probe');
     secretDir = join(dir, 'control-plane-only');
     mkdirSync(probeDir);

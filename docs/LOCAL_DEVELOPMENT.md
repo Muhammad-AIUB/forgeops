@@ -20,7 +20,11 @@ This guide runs the whole ForgeOps stack on one Windows machine. It is a **local
   ```powershell
   $env:DOCKER_HOST = "npipe:////./pipe/docker_engine"
   ```
-- Temporal CLI (verified: CLI 1.10.1, Server 1.32.2).
+- Temporal CLI (verified: CLI 1.10.1, Server 1.32.2). The Temporal integration tests (`interpreter`, `dispatch-restart`,
+  `reconciliation-temporal`) start their own ephemeral dev server from it: they use `TEMPORAL_CLI_PATH` if set, otherwise
+  a `temporal` executable on `PATH`, and fail with an explicit message if neither exists. On macOS (Apple Silicon) the
+  official release archive is `temporal_cli_1.10.1_darwin_arm64.tar.gz`; verify it against the release's `checksums.txt`,
+  extract it to a folder of your choice and set `TEMPORAL_CLI_PATH` to the extracted `temporal` binary.
 
 ## 3. One-time setup
 

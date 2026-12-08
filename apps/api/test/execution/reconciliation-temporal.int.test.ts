@@ -11,6 +11,7 @@ import { TemporalClientGateway } from '../../src/modules/execution/temporal/temp
 import { TemporalGateway } from '../../src/modules/execution/temporal/temporal-gateway';
 import { createUser, login, resetDatabase, startTestApp, type Session, type TestContext } from '../support/test-app';
 import { createPublishedWorkflow, executionRow, startExecution, type WorkflowFixture } from './fixtures';
+import { resolveTemporalCli } from '../support/temporal-cli';
 
 /**
  * M-1 against REAL Temporal: two ephemeral dev servers started from the installed Temporal CLI (the same approach
@@ -22,7 +23,7 @@ import { createPublishedWorkflow, executionRow, startExecution, type WorkflowFix
  *  - "wrong namespace": a gateway whose namespace does not exist answers NamespaceNotFound, an uncertain error that
  *    must never fail anything.
  */
-const TEMPORAL_CLI = process.env.TEMPORAL_CLI_PATH ?? 'C:\\Users\\mdjub\\AppData\\Local\\Programs\\Temporal\\temporal.exe';
+const TEMPORAL_CLI = resolveTemporalCli();
 
 /** Starts real workflows unless told to skip (an execution row whose workflow does not exist: "genuinely missing"). */
 class SelectiveGateway extends TemporalClientGateway {

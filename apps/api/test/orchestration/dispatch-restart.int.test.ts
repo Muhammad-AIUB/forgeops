@@ -26,6 +26,7 @@ import type { AuditService } from '../../src/modules/audit/audit.service';
 import type { ExecutionControlService } from '../../src/modules/execution/execution-control.service';
 import type { ExecutionService } from '../../src/modules/execution/execution.service';
 import type { DispatchKeyStore } from '../../src/orchestration/dispatch/dispatch-keys';
+import { resolveTemporalCli } from '../support/temporal-cli';
 
 /**
  * C-1: a Worker Runtime restart must not use up a step's retries. These tests run the REAL dispatch activity
@@ -36,7 +37,7 @@ import type { DispatchKeyStore } from '../../src/orchestration/dispatch/dispatch
  *
  * Backoff is shortened (200 ms) so the tests are fast; the try arithmetic is the production one.
  */
-const TEMPORAL_CLI = process.env.TEMPORAL_CLI_PATH ?? 'C:\\Users\\mdjub\\AppData\\Local\\Programs\\Temporal\\temporal.exe';
+const TEMPORAL_CLI = resolveTemporalCli();
 
 let env: TestWorkflowEnvironment;
 let bundle: WorkflowBundleWithSourceMap;

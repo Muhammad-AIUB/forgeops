@@ -27,6 +27,7 @@ import { TemporalClientGateway } from '../../src/modules/execution/temporal/temp
 import { loadConfig } from '../../src/common/config/config';
 import { AppError } from '../../src/common/errors/app-error';
 import { classifySignalError } from '../../src/modules/approvals/signal-delivery';
+import { resolveTemporalCli } from '../support/temporal-cli';
 
 /**
  * Interpreter workflow tests against a local, ephemeral Temporal dev server started from the already
@@ -34,7 +35,7 @@ import { classifySignalError } from '../../src/modules/approvals/signal-delivery
  * Activities are mocked: these tests cover the interpreter's ordering, approval, failure and
  * cancellation behaviour, not the modules behind the activities.
  */
-const TEMPORAL_CLI = process.env.TEMPORAL_CLI_PATH ?? 'C:\\Users\\mdjub\\AppData\\Local\\Programs\\Temporal\\temporal.exe';
+const TEMPORAL_CLI = resolveTemporalCli();
 
 let env: TestWorkflowEnvironment;
 let bundle: WorkflowBundleWithSourceMap;
