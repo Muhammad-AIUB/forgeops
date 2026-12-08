@@ -14,13 +14,23 @@ export const INVITE_PATH = '/invite';
 let captured: string | null = null;
 
 /**
- * On `/invite`: removes any fragment from the address bar (replacing the current history entry, so neither the
- * address bar nor session history keeps it) and remembers its `token` value in memory. Elsewhere it changes nothing.
- * Returns the remembered token; calling it again returns the same token until `forgetInviteToken()` is called.
+ * Whether the router renders the invite page for this path. React Router matches route paths case-insensitively and
+ * ignores trailing slashes, so `/invite/` and `/Invite` show the invite page too; the fragment must be removed on
+ * every such path, or the token would stay in the address bar and session history.
+ */
+function isInvitePath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, '').toLowerCase() === INVITE_PATH;
+}
+
+/**
+ * On the invite page's path: removes any fragment from the address bar (replacing the current history entry, so
+ * neither the address bar nor session history keeps it) and remembers its `token` value in memory. Elsewhere it
+ * changes nothing. Returns the remembered token; calling it again returns the same token until `forgetInviteToken()`
+ * is called.
  */
 export function captureInviteToken(): string | null {
   const { pathname, search, hash } = window.location;
-  if (pathname === INVITE_PATH && hash) {
+  if (isInvitePath(pathname) && hash) {
     const token = new URLSearchParams(hash.slice(1)).get('token');
     window.history.replaceState(window.history.state, '', `${pathname}${search}`);
     captured = token && token.length > 0 ? token : null;

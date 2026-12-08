@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { captureInviteToken, forgetInviteToken, invitationLink } from './invite-token';
+import { matchPath } from 'react-router';
+import { INVITE_PATH, captureInviteToken, forgetInviteToken, invitationLink } from './invite-token';
 
 const TOKEN = 'A'.repeat(20) + '-_' + 'b'.repeat(21);
 
@@ -52,6 +53,29 @@ describe('invite token capture (ADR-026 §13)', () => {
     window.history.replaceState(null, '', `/login#token=${TOKEN}`);
     expect(captureInviteToken()).toBeNull();
     expect(window.location.hash).toBe(`#token=${TOKEN}`);
+
+    for (const path of ['/invite/x', '/invites', '/x/invite']) {
+      expect(matchPath(INVITE_PATH, path)).toBeNull();
+      window.history.replaceState(null, '', `${path}#token=${TOKEN}`);
+      expect(captureInviteToken()).toBeNull();
+      expect(window.location.hash).toBe(`#token=${TOKEN}`);
+    }
+  });
+
+  // Regression: the router renders the invite page for these paths too (case-insensitive, trailing slashes ignored),
+  // but the fragment used to be removed only on exactly `/invite`, leaving the token in the address bar and history.
+  it('removes the fragment on every path the router matches to the invite page', () => {
+    for (const path of ['/invite/', '/invite//', '/INVITE', '/Invite/']) {
+      expect(matchPath(INVITE_PATH, path)).not.toBeNull();
+      forgetInviteToken();
+      window.history.replaceState(null, '', `${path}?x=1#token=${TOKEN}`);
+
+      expect(captureInviteToken()).toBe(TOKEN);
+      expect(window.location.pathname).toBe(path);
+      expect(window.location.search).toBe('?x=1');
+      expect(window.location.hash).toBe('');
+      expect(window.location.href).not.toContain(TOKEN);
+    }
   });
 
   it('builds the link from the app origin, with the token in the fragment', () => {
