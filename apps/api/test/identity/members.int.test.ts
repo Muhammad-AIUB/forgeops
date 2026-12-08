@@ -132,7 +132,9 @@ describe('Feature 02 — team and role management', () => {
       expect(s.me.role).toBe('OPERATOR');
       const audit = await auditRows('member.created');
       expect(audit).toHaveLength(1);
-      expect(audit[0]).toMatchObject({ actor_id: ownerId, target_id: res.body.id });
+      expect(audit[0]).toMatchObject({ actor_id: ownerId, target_id: res.body.id, severity: 'security' });
+      // ADR-026 §7: the shared insert path records how the member was created.
+      expect(audit[0].metadata).toEqual({ email: 'new.person@example.test', displayName: 'New Person', role: 'OPERATOR', via: 'direct' });
       expect(JSON.stringify(audit)).not.toContain(NEW_PASSWORD);
     });
 
@@ -152,6 +154,8 @@ describe('Feature 02 — team and role management', () => {
       expect(statuses).toEqual([201, 409, 409]);
       const { rows } = await ctx.pool.query(`select count(*)::int as n from users where email = 'race@example.test'`);
       expect(rows[0].n).toBe(1);
+      // The losers rolled back entirely: one member.created event, for the one user that exists.
+      expect(await auditRows('member.created')).toHaveLength(1);
     });
 
     it('rejects malformed, weak and extra fields with 400', async () => {

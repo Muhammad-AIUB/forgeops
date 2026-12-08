@@ -96,6 +96,7 @@ All of them are set in the Vercel project (Settings → Environment Variables), 
 | `LOGIN_RATE_LIMIT_PER_MINUTE` | default `5`; never raise in production | No | See the limitation in §6. |
 | `SESSION_IDLE_MINUTES`, `SESSION_ABSOLUTE_HOURS` | defaults `30`, `12` | No | |
 | `INVITATION_TTL_HOURS`, `INVITATION_MAX_PENDING` | defaults `72` (1–168), `50` | No | ADR-026 §5, §8. The pending cap is enforced in the database transaction (advisory lock), so it is global across instances. |
+| `INVITATION_RATE_LIMIT_PER_MINUTE`, `INVITATION_TOKEN_ATTEMPTS_PER_15_MINUTES` | defaults `10`, `5` | No | ADR-026 §8: public `POST /auth/invitations/preview` and `/accept`, per client IP per minute and per token (SHA-256) per 15 minutes, preview and accept counted together. In memory, **per instance**, like the login limits (see §6). |
 | `APPROVAL_TIMEOUT_SECONDS`, `APPROVAL_SIGNAL_STUCK_AFTER_SECONDS`, `APPROVAL_SIGNAL_ATTENTION_ATTEMPTS` | defaults | No | **Must equal the Control Plane Worker's values** (both processes read them). |
 | `APP_VERSION`, `GIT_COMMIT` | optional | No | Shown by `/system/info`. Vercel's `VERCEL_GIT_COMMIT_SHA` cannot be mapped inside `vercel.json`; set `GIT_COMMIT` by hand or leave it empty. |
 | `LOG_LEVEL` | default `info` | No | |

@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { ThrottlerGuard } from '@nestjs/throttler';
+import { ThrottlerGuard, type ThrottlerRequest } from '@nestjs/throttler';
 import type { Request } from 'express';
 
 /** Client IP as seen by Express. With TRUST_PROXY=false (default) this is the socket address. */
@@ -14,6 +14,9 @@ export function loginEmail(req: Record<string, unknown>): string {
   return typeof body?.email === 'string' ? body.email.trim().toLowerCase().slice(0, 254) : '';
 }
 
+/** The named throttlers the login guard applies. Every other bucket (e.g. the invitation ones) is skipped. */
+export const LOGIN_THROTTLERS: readonly string[] = ['login', 'login-ip', 'login-account'];
+
 /**
  * Login rate limits (SECURITY_DESIGN.md §1, security review M2). Three buckets are configured in
  * AppModule and all must pass:
@@ -23,6 +26,12 @@ export function loginEmail(req: Record<string, unknown>): string {
  */
 @Injectable()
 export class LoginThrottlerGuard extends ThrottlerGuard {
+  /** ThrottlerGuard applies every configured bucket; this guard counts only the login ones. */
+  protected override async handleRequest(props: ThrottlerRequest): Promise<boolean> {
+    if (!LOGIN_THROTTLERS.includes(props.throttler.name ?? 'default')) return true;
+    return super.handleRequest(props);
+  }
+
   protected override async getTracker(req: Record<string, unknown>): Promise<string> {
     return `${clientIp(req)}|${loginEmail(req)}`;
   }

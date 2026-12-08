@@ -20,6 +20,9 @@ export function testConfig(overrides: Record<string, string> = {}): AppConfig {
     DATABASE_URL: inject('databaseUrl'),
     TEMPORAL_ENABLED: 'false',
     LOGIN_RATE_LIMIT_PER_MINUTE: '1000',
+    // ADR-026 §8 public invitation limits; throttling tests set the production defaults explicitly.
+    INVITATION_RATE_LIMIT_PER_MINUTE: '1000',
+    INVITATION_TOKEN_ATTEMPTS_PER_15_MINUTES: '1000',
     ...overrides,
   });
 }

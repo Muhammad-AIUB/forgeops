@@ -24,6 +24,21 @@ API base path:
 - POST /api/v1/auth/logout
 - GET /api/v1/auth/me
 
+### Invitations (ADR-026)
+
+Owner only (`member:manage`):
+
+- POST /api/v1/members/invitations — `{ email, role, displayName? }` → `201 { invitation, token }`; the only response that ever contains the raw token
+- GET /api/v1/members/invitations — `?status&page&pageSize` → `Page<InvitationDto>`
+- POST /api/v1/members/invitations/:id/revoke → `200 InvitationDto`; `409 INVITATION_NOT_PENDING` for accepted or expired
+
+Public (no session; CSRF required; rate-limited per client IP and per token, per API instance):
+
+- POST /api/v1/auth/invitations/preview — `{ token }` → `200 { email, displayName, role, expiresAt }`; `409 EMAIL_TAKEN` if a user with the invited email exists
+- POST /api/v1/auth/invitations/accept — `{ token, displayName, password }` → `201 { email }`; no session is created, the user signs in through `/auth/login`
+
+The token is sent only in the request body. Unknown, expired, revoked and used tokens all get the same `400 INVITATION_INVALID`; the reason is recorded only in the audit log (`member.invitation_rejected`). Other errors: `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` (invitation stays pending), `429 RATE_LIMITED`, `403 CSRF_INVALID`, `503 INVITATION_BUSY` (lock or statement timeout; nothing changed, retry) and `503 INVITATION_OUTCOME_UNKNOWN` (connection lost during commit; try signing in).
+
 ## 4. Workflow APIs
 
 - POST /api/v1/workflows

@@ -114,6 +114,10 @@ export const INVITATION_INVALID = 'INVITATION_INVALID';
 export const INVITATION_NOT_PENDING = 'INVITATION_NOT_PENDING';
 export const INVITATION_LIMIT = 'INVITATION_LIMIT';
 export const EMAIL_TAKEN = 'EMAIL_TAKEN';
+/** 503: the acceptance transaction hit its lock or statement timeout and was rolled back; retrying is safe. */
+export const INVITATION_BUSY = 'INVITATION_BUSY';
+/** 503: the connection was lost while committing the acceptance; the account may or may not exist (ADR-026 §7). */
+export const INVITATION_OUTCOME_UNKNOWN = 'INVITATION_OUTCOME_UNKNOWN';
 
 /**
  * Raw invitation token: 32 random bytes, base64url, 43 characters (ADR-026 §3). The message is a fixed string so a

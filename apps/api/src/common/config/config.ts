@@ -28,6 +28,10 @@ const configSchema = z.object({
   INVITATION_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(72),
   /** Workspace-wide cap on PENDING invitations (ADR-026 §8, §8.1). */
   INVITATION_MAX_PENDING: z.coerce.number().int().min(1).default(50),
+  /** Public invitation endpoints, per client IP, preview and accept together (ADR-026 §8). Per API instance. */
+  INVITATION_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(10),
+  /** Public invitation endpoints, per token (keyed by its SHA-256), preview and accept together (ADR-026 §8). Per API instance. */
+  INVITATION_TOKEN_ATTEMPTS_PER_15_MINUTES: z.coerce.number().int().min(1).default(5),
   TEMPORAL_ADDRESS: z.string().default('localhost:7233'),
   TEMPORAL_NAMESPACE: z.string().default('default'),
   /** TLS to the Temporal frontend. Required for any Temporal service reached over a network (e.g. Temporal Cloud). */

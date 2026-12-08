@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { and, asc, count, eq, ilike, or, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
-import type { CreateMemberRequest, listMembersQuerySchema, Page, Role, UpdateMemberRequest, UserDto } from '@forgeops/contracts';
+import { EMAIL_TAKEN, emailSchema, type CreateMemberRequest, type listMembersQuerySchema, type Page, type Role, type UpdateMemberRequest, type UserDto } from '@forgeops/contracts';
 import { DRIZZLE, type Database, type Tx } from '../../common/database/database.module';
 import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
 import { AppError } from '../../common/errors/app-error';
@@ -13,6 +13,17 @@ import { PasswordService } from './password.service';
 import { SessionsService } from './sessions.service';
 
 export type ListMembersQuery = z.output<typeof listMembersQuerySchema>;
+
+/** How a member was created; recorded as `via` in the `member.created` audit metadata (ADR-026 §7). */
+export type MemberCreatedVia = 'direct' | 'invitation';
+
+/** Input of MembersService.insertMember. The password is already hashed (Argon2id), outside the transaction. */
+export interface NewMember {
+  email: string;
+  displayName: string;
+  role: Role;
+  passwordHash: string;
+}
 
 /** Escapes LIKE wildcards so a search term is matched literally. */
 function likePattern(term: string): string {
@@ -64,37 +75,57 @@ export class MembersService {
   }
 
   async create(input: CreateMemberRequest, ctx: RequestContext): Promise<UserDto> {
-    const email = input.email.toLowerCase();
+    const email = emailSchema.parse(input.email);
+    // Cheap pre-check so a taken email does not cost an Argon2id hash; insertMember checks again in the transaction.
     const [existing] = await this.db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
     if (existing) throw this.emailTaken();
 
     const passwordHash = await this.passwords.hash(input.initialPassword);
+    const row = await this.db.transaction((tx) =>
+      this.insertMember(tx, { email, displayName: input.displayName, role: input.role, passwordHash }, ctx, 'direct'),
+    );
+    return toUserDto(row);
+  }
+
+  /**
+   * The one place that creates a user row through the API, shared by direct creation (`create`) and invitation
+   * acceptance (ADR-026 §7), so normalisation, the uniqueness check, unique-violation handling and the
+   * `member.created` audit event are identical for both paths. Runs inside the caller's transaction and never
+   * commits: any error (including EMAIL_TAKEN) rolls the caller's whole transaction back.
+   *
+   * Actor of `member.created`: `ctx.actor` for `direct` (the Owner); the new user themself for `invitation`
+   * (ADR-026 §9), since an invitee has no session. `via` is recorded in the audit metadata.
+   */
+  async insertMember(tx: Tx, input: NewMember, ctx: RequestContext, via: MemberCreatedVia): Promise<UserRow> {
+    const email = emailSchema.parse(input.email);
+    const [existing] = await tx.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
+    if (existing) throw this.emailTaken();
+
+    let created: UserRow;
     try {
-      const row = await this.db.transaction(async (tx) => {
-        const [created] = await tx
-          .insert(users)
-          .values({ email, displayName: input.displayName, passwordHash, role: input.role })
-          .returning();
-        await this.audit.record(
-          {
-            actor: ctx.actor,
-            action: 'member.created',
-            targetType: 'user',
-            targetId: created!.id,
-            severity: 'security',
-            requestId: ctx.requestId,
-            metadata: { email, displayName: input.displayName, role: input.role },
-          },
-          tx,
-        );
-        return created!;
-      });
-      return toUserDto(row);
+      [created] = (await tx
+        .insert(users)
+        .values({ email, displayName: input.displayName, passwordHash: input.passwordHash, role: input.role })
+        .returning()) as [UserRow];
     } catch (err) {
-      // A concurrent create with the same email loses the race on the unique index.
+      // A concurrent creation of the same email that the check above could not see yet loses on the unique index.
+      // The statement error has already aborted the transaction; rethrowing makes the caller roll it back.
       if (isUniqueViolation(err)) throw this.emailTaken();
       throw err;
     }
+    await this.audit.record(
+      {
+        actor: via === 'invitation' ? { id: created.id, name: created.displayName } : ctx.actor,
+        action: 'member.created',
+        targetType: 'user',
+        targetId: created.id,
+        severity: 'security',
+        requestId: ctx.requestId,
+        metadata: { email, displayName: created.displayName, role: input.role, via },
+      },
+      tx,
+    );
+    return created;
   }
 
   async update(id: string, input: UpdateMemberRequest, ctx: RequestContext): Promise<UserDto> {
@@ -220,7 +251,7 @@ export class MembersService {
   }
 
   private emailTaken(): AppError {
-    return AppError.conflict('EMAIL_TAKEN', 'A member with this email already exists.');
+    return AppError.conflict(EMAIL_TAKEN, 'A member with this email already exists.');
   }
 
   private lastOwner(): AppError {

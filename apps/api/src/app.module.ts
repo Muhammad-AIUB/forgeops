@@ -9,6 +9,7 @@ import { HttpExceptionFilter } from './common/errors/http-exception.filter';
 import { loggerParams } from './common/logging/logger';
 import { AuditModule } from './modules/audit/audit.module';
 import { IdentityModule } from './modules/identity/identity.module';
+import { invitationThrottlers } from './modules/identity/invitation-throttler.guard';
 import { clientIp, loginEmail } from './modules/identity/login-throttler.guard';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { SystemModule } from './system/system.module';
@@ -33,6 +34,8 @@ export class AppModule {
           { name: 'login', ttl: 60_000, limit: config.LOGIN_RATE_LIMIT_PER_MINUTE },
           { name: 'login-ip', ttl: 60_000, limit: config.LOGIN_RATE_LIMIT_PER_MINUTE * 4, getTracker: (req) => clientIp(req) },
           { name: 'login-account', ttl: 15 * 60_000, limit: config.LOGIN_RATE_LIMIT_PER_MINUTE * 2, getTracker: (req) => loginEmail(req) },
+          // ADR-026 §8: public invitation preview/accept; applied only by InvitationThrottlerGuard.
+          ...invitationThrottlers(config),
         ]),
         DatabaseModule,
         AuditModule,

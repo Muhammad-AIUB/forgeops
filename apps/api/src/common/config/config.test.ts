@@ -14,6 +14,17 @@ describe('loadConfig', () => {
     expect(loadConfig({ ...base, NODE_ENV: 'production', COOKIE_SECURE: 'true' }).COOKIE_SECURE).toBe(true);
   });
 
+  it('defaults the public invitation limits to ADR-026 §8 values and accepts only positive integers', () => {
+    const config = loadConfig(base);
+    expect(config.INVITATION_RATE_LIMIT_PER_MINUTE).toBe(10);
+    expect(config.INVITATION_TOKEN_ATTEMPTS_PER_15_MINUTES).toBe(5);
+    expect(loadConfig({ ...base, INVITATION_RATE_LIMIT_PER_MINUTE: '20' }).INVITATION_RATE_LIMIT_PER_MINUTE).toBe(20);
+    for (const bad of ['0', '-1', '1.5', 'ten']) {
+      expect(() => loadConfig({ ...base, INVITATION_RATE_LIMIT_PER_MINUTE: bad })).toThrow(/INVITATION_RATE_LIMIT_PER_MINUTE/);
+      expect(() => loadConfig({ ...base, INVITATION_TOKEN_ATTEMPTS_PER_15_MINUTES: bad })).toThrow(/INVITATION_TOKEN_ATTEMPTS_PER_15_MINUTES/);
+    }
+  });
+
   it('never echoes configuration values in validation errors', () => {
     expect(() => loadConfig({ DATABASE_URL: '', TEMPORAL_API_KEY: 'super-secret-key' })).toThrow(/^Invalid configuration: DATABASE_URL$/);
   });
