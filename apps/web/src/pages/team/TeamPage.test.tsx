@@ -60,7 +60,7 @@ describe('TeamPage invitations (ADR-026 §10)', () => {
     expect(within(table).getByText('pending@example.test')).toBeInTheDocument();
     expect(within(rows[3]!).getByText('Owner')).toBeInTheDocument();
     expect(within(rows[0]!).getByText(/2026/)).toBeInTheDocument();
-    expect(within(rows[4]!).getByText(/Cannot be accepted: a member with this email already exists/)).toBeInTheDocument();
+    expect(within(rows[4]!).getByText(/Cannot be accepted: an account with this email already exists/)).toBeInTheDocument();
     expect(within(table).getAllByRole('button', { name: /Revoke invitation for/ }).map((b) => b.getAttribute('aria-label'))).toEqual([
       'Revoke invitation for pending@example.test',
       'Revoke invitation for taken@example.test',
@@ -181,7 +181,11 @@ describe('TeamPage invitations (ADR-026 §10)', () => {
     const dialog = screen.getByRole('dialog', { name: 'Invite member' });
     await user.type(within(dialog).getByLabelText(/Email/), 'taken@example.test');
     await user.click(within(dialog).getByRole('button', { name: 'Create invitation' }));
-    expect(await within(dialog).findByText(/A member with this email already exists/)).toBeInTheDocument();
+    // The account may belong to another workspace (ADR-027): the text covers both cases and never tells the Owner
+    // only to "reactivate" someone who is not on their Team page.
+    const message = await within(dialog).findByText(/An account with this email already exists/);
+    expect(message).toHaveTextContent(/deactivated member of this workspace, reactivate it on the Team page/);
+    expect(message).toHaveTextContent(/belongs to another workspace cannot be invited/);
     expect(within(dialog).getByLabelText(/Email/)).toHaveAttribute('aria-invalid', 'true');
 
     response = apiError(409, 'INVITATION_LIMIT', 'There are already 50 pending invitations. Revoke one before inviting again.');

@@ -15,6 +15,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "e2e": "node --env-file=../api/.env ../../node_modules/@playwright/test/cli.js test",
+    "e2e:accounts": "playwright test -c playwright.accounts.config.ts",
     "typecheck:e2e": "tsc -p e2e/tsconfig.json"
   },
   "dependencies": {

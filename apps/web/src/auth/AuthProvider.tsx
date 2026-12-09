@@ -64,6 +64,18 @@ function dropWorkspaceData(qc: QueryClient): void {
   });
 }
 
+/**
+ * Tells this browser's other tabs that the shared session cookie now belongs to someone else (sign-in, sign-up) or to
+ * no one (sign-out). The message carries no data: each tab asks the server who it is. Tabs of one browser profile
+ * share the cookie and the channel alike, so the channel reaches exactly the tabs that are affected.
+ */
+const AUTH_CHANNEL = 'forgeops-auth';
+const SESSION_CHANGED = 'session-changed';
+
+function openAuthChannel(): BroadcastChannel | null {
+  return typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(AUTH_CHANNEL);
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const qc = useQueryClient();
   const location = useLocation();
@@ -101,6 +113,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     staleTime: 60_000,
   });
 
+  // Another tab signed in, signed up or signed out. Without this, this tab would keep the previous account's name and
+  // cached pages on screen while its requests are already answered for the new session, until the identity query
+  // next goes stale. Requests in flight are stopped first; the identity is then read again, and `claimCache` drops
+  // the previous account's data before the new account is shown (or the tab goes to sign-in when no session is left).
+  const channel = useRef<BroadcastChannel | null>(null);
+  useEffect(() => {
+    const ch = openAuthChannel();
+    channel.current = ch;
+    if (!ch) return;
+    ch.onmessage = (event: MessageEvent) => {
+      if (event.data !== SESSION_CHANGED) return;
+      void qc.cancelQueries(WORKSPACE_DATA);
+      resetCsrfToken();
+      // The identity query's own function runs (it calls `claimCache`); a failed request keeps the current state.
+      void qc.refetchQueries({ queryKey: keys.me }).then(() => {
+        const state = qc.getQueryState<MeDto | null>(keys.me);
+        if (state?.status !== 'success' || state.data) return;
+        // Signed out elsewhere: nothing of the account stays in this tab.
+        setEndedReason('signed-out');
+        qc.removeQueries(WORKSPACE_DATA);
+        cacheOwner.current = null;
+      });
+    };
+    return () => {
+      channel.current = null;
+      ch.close();
+    };
+  }, [qc]);
+  const announceSessionChange = useCallback(() => channel.current?.postMessage(SESSION_CHANGED), []);
+
   // A 401 from any request means the session ended: clear cached data. RequireAuth then sends the user to sign in
   // (one redirect, from the router's own location, so ?next= and the notice are never lost to a competing navigation).
   useEffect(() => {
@@ -132,9 +174,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setEndedReason(null);
       claimCache(result);
       qc.setQueryData(keys.me, result);
+      announceSessionChange();
       return result;
     },
-    [qc, claimCache],
+    [qc, claimCache, announceSessionChange],
   );
 
   const signup = useCallback(
@@ -143,9 +186,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setEndedReason(null);
       claimCache(result);
       qc.setQueryData(keys.me, result);
+      announceSessionChange();
       return result;
     },
-    [qc, claimCache],
+    [qc, claimCache, announceSessionChange],
   );
 
   const logout = useCallback(async () => {
@@ -158,8 +202,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       qc.clear();
       cacheOwner.current = null;
       qc.setQueryData(keys.me, null);
+      announceSessionChange();
     }
-  }, [qc]);
+  }, [qc, announceSessionChange]);
 
   const value = useMemo<AuthContextValue>(() => ({ me, can, login, signup, logout, endedReason }),
     [me, can, login, signup, logout, endedReason],

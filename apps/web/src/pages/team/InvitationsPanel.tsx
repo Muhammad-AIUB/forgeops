@@ -62,7 +62,7 @@ export function InvitationsPanel({ onInvite }: { onInvite: () => void }) {
         <div className="flex flex-col items-start gap-1">
           <Badge tone={STATUS_TONE[i.status]}>{STATUS_LABEL[i.status]}</Badge>
           {i.blockedReason === 'EMAIL_TAKEN' ? (
-            <span className="max-w-56 text-xs text-warning">Cannot be accepted: a member with this email already exists. Revoke it.</span>
+            <span className="max-w-56 text-xs text-warning">Cannot be accepted: an account with this email already exists. Revoke it.</span>
           ) : null}
         </div>
       ),

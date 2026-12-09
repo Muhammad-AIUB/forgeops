@@ -206,6 +206,62 @@ describe('AuthProvider', () => {
     expect(leaks(renders)).toEqual([]);
   });
 
+  /** What another tab of the same browser does after it signed in, signed up or signed out. */
+  function announceFromAnotherTab() {
+    const tab = new BroadcastChannel('forgeops-auth');
+    tab.postMessage('session-changed');
+    tab.close();
+  }
+
+  it('re-reads who is signed in as soon as another tab changes the session, without waiting for a refetch', async () => {
+    let me: MeDto = first;
+    const api = mockApi({ 'GET /auth/me': () => me, 'GET /secret': () => ({ workspace: me.workspace.name }) });
+    const renders: string[] = [];
+    renderApp('/', { routes: probeRoutes(renders, { count: 0 }) });
+    await screen.findByText('Acme platform: Acme platform');
+    expect(api.callsTo('GET', '/auth/me')).toHaveLength(1);
+
+    // The other tab signs in as someone else. Nothing in this tab is touched: no focus, no navigation, no 401.
+    me = other;
+    announceFromAnotherTab();
+
+    await screen.findByText('Other workspace: Other workspace');
+    expect(leaks(renders)).toEqual([]);
+    expect(api.callsTo('GET', '/auth/me')).toHaveLength(2);
+  });
+
+  it('shows nothing of the account once another tab signed out', async () => {
+    let me: MeDto | null = first;
+    mockApi({
+      'GET /auth/me': () => me ?? apiError(401, 'UNAUTHENTICATED', 'Not signed in.'),
+      'GET /secret': () => ({ workspace: me?.workspace.name }),
+    });
+    const { client } = renderApp('/', { routes: probeRoutes([], { count: 0 }) });
+    await screen.findByText('Acme platform: Acme platform');
+
+    me = null;
+    announceFromAnotherTab();
+
+    await screen.findByText('Signed out: no data');
+    expect(client.getQueryData(secretKey)).toBeUndefined();
+  });
+
+  it('tells the other tabs when this tab signs in', async () => {
+    let me: MeDto = first;
+    mockApi({ 'GET /auth/me': () => me, 'GET /secret': () => ({ workspace: me.workspace.name }), 'POST /auth/login': () => (me = other) });
+    renderApp('/', { routes: probeRoutes([], { count: 0 }) });
+    await screen.findByText('Acme platform: Acme platform');
+    const otherTab = new BroadcastChannel('forgeops-auth');
+    const heard = new Promise<unknown>((resolve) => {
+      otherTab.onmessage = (event: MessageEvent) => resolve(event.data);
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in as the other account' }));
+
+    expect(await heard).toBe('session-changed');
+    otherTab.close();
+  });
+
   it('keeps cached data when the same account signs in again', async () => {
     let me: MeDto | null = first;
     const api = mockApi({

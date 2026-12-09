@@ -27,6 +27,14 @@ interface CreatedLink {
   expiresAt: string;
 }
 
+/**
+ * Shown when the invited email already has an account. One email belongs to one workspace (ADR-027), so the account
+ * is either a member of this workspace (possibly deactivated) or lives in another one, where the Team page cannot help.
+ */
+export const EMAIL_TAKEN_MESSAGE =
+  'An account with this email already exists. If it is a deactivated member of this workspace, reactivate it on the Team page. ' +
+  'An account that belongs to another workspace cannot be invited: ask the person for a different email address.';
+
 const EMPTY_FORM: FormState = { email: '', displayName: '', role: 'OPERATOR' };
 
 /** `{ path, message }[]` from a 400 VALIDATION_FAILED body, as field errors. */
@@ -98,7 +106,8 @@ export function InviteMemberDialog({ open, onClose }: { open: boolean; onClose: 
       });
     } catch (error) {
       if (isApiError(error) && error.code === EMAIL_TAKEN) {
-        setErrors({ email: 'A member with this email already exists. Reactivate them on the Team page instead of inviting.' });
+        // The account may be a member here or belong to another workspace (ADR-027); the API does not say which.
+        setErrors({ email: EMAIL_TAKEN_MESSAGE });
       } else if (isApiError(error) && error.code === 'VALIDATION_FAILED') {
         const fieldErrors = validationDetailsToFieldErrors(error.details);
         setErrors(fieldErrors);

@@ -10,5 +10,5 @@
     "sourceMap": false,
     "types": ["node"]
   },
-  "include": ["./**/*.ts", "../playwright.config.ts"]
+  "include": ["./**/*.ts", "../playwright.config.ts", "../playwright.accounts.config.ts"]
 }

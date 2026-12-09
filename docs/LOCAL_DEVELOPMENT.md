@@ -110,6 +110,7 @@ Cookies use `Secure=false` on plain local HTTP (`COOKIE_SECURE=false`). Any HTTP
 | Web (Vitest + Testing Library) | `npm run test -w @forgeops/web` |
 | Full-stack smoke test (stack from §4 running) | `node --env-file=apps/api/.env scripts/e2e-smoke.mjs` |
 | Browser E2E, Playwright Chromium (stack from §4 running; once: `npx playwright install chromium`) | `npm run e2e -w @forgeops/web` |
+| Account journeys only: sign-up, invitations, roles, workspace isolation, account switching (needs only PostgreSQL, the API and the web app; creates its own accounts, no env file) | `npm run e2e:accounts -w @forgeops/web` |
 
 The smoke test needs `E2E_OPERATOR_PASSWORD` in `apps/api/.env` and creates its own users, project and workflows (prefixed `e2e-`).
 
