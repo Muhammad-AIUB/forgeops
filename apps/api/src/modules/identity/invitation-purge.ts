@@ -50,6 +50,8 @@ export async function purgeInvitations(db: Database, audit: AuditService, option
     const result: InvitationPurgeResult = { applied: true, count: deleted.length, cutoff: clock.rows[0]!.cutoff };
     await audit.record(
       {
+        // An operator command across all workspaces: a platform event that belongs to no workspace (ADR-027).
+        workspaceId: null,
         actor: null,
         action: INVITATIONS_PURGED_ACTION,
         targetType: 'invitation',

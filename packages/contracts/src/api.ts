@@ -55,9 +55,16 @@ export interface UserDto {
   lastLoginAt: string | null;
 }
 
+/** The workspace a user belongs to (ADR-027). Every user belongs to exactly one. */
+export interface WorkspaceDto {
+  id: string;
+  name: string;
+}
+
 export interface MeDto extends UserDto {
   permissions: Permission[];
   sessionExpiresAt: string;
+  workspace: WorkspaceDto;
 }
 
 export const emailSchema = z.string().trim().toLowerCase().email().max(254);
@@ -69,6 +76,17 @@ export const displayNameSchema = z.string().trim().min(1).max(100);
 
 export const loginRequestSchema = z.object({ email: emailSchema, password: z.string().min(1).max(256) }).strict();
 export type LoginRequest = z.infer<typeof loginRequestSchema>;
+
+export const workspaceNameSchema = z.string().trim().min(1).max(100);
+
+/**
+ * Self-service sign-up (ADR-027): creates a new account and its own workspace, with the new user as its Owner.
+ * It never joins an existing workspace; joining a team is only by invitation (ADR-026).
+ */
+export const signupRequestSchema = z
+  .object({ email: emailSchema, displayName: displayNameSchema, password: passwordSchema, workspaceName: workspaceNameSchema.optional() })
+  .strict();
+export type SignupRequest = z.infer<typeof signupRequestSchema>;
 
 export const updateProfileRequestSchema = z.object({ displayName: displayNameSchema }).strict();
 export type UpdateProfileRequest = z.infer<typeof updateProfileRequestSchema>;

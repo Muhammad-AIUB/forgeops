@@ -11,7 +11,7 @@ import {
 } from '@forgeops/contracts';
 import type { z } from 'zod';
 import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
-import { CurrentUser, ReqContext, RequirePermissions } from '../../common/auth/decorators';
+import { CurrentUser, ReqContext, RequirePermissions, WorkspaceId } from '../../common/auth/decorators';
 import { UuidParamPipe, ZodPipe } from '../../common/validation/zod.pipe';
 import { ApprovalsService, type ListApprovalsQuery, type ListSignalDeliveriesQuery } from './approvals.service';
 
@@ -34,8 +34,11 @@ export class ApprovalsController {
   // Declared before ':id' so the static path is not parsed as an approval id.
   @Get('signal-deliveries')
   @RequirePermissions('system:read')
-  signalDeliveries(@Query(new ZodPipe(listSignalDeliveriesQuerySchema)) query: ListSignalDeliveriesQuery): Promise<SignalDeliveryOverviewDto> {
-    return this.approvals.listSignalDeliveries(query);
+  signalDeliveries(
+    @WorkspaceId() workspaceId: string,
+    @Query(new ZodPipe(listSignalDeliveriesQuerySchema)) query: ListSignalDeliveriesQuery,
+  ): Promise<SignalDeliveryOverviewDto> {
+    return this.approvals.listSignalDeliveries(workspaceId, query);
   }
 
   @Get(':id')

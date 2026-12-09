@@ -8,7 +8,7 @@ import {
   type UpdateMemberRequest,
   type UserDto,
 } from '@forgeops/contracts';
-import { CurrentUser, ReqContext, RequirePermissions } from '../../common/auth/decorators';
+import { CurrentUser, ReqContext, RequirePermissions, WorkspaceId } from '../../common/auth/decorators';
 import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
 import { UuidParamPipe, ZodPipe } from '../../common/validation/zod.pipe';
 import { MembersService, type ListMembersQuery } from './members.service';
@@ -20,8 +20,8 @@ export class MembersController {
   constructor(private readonly members: MembersService) {}
 
   @Get()
-  list(@Query(new ZodPipe(listMembersQuerySchema)) query: ListMembersQuery): Promise<Page<UserDto>> {
-    return this.members.list(query);
+  list(@WorkspaceId() workspaceId: string, @Query(new ZodPipe(listMembersQuerySchema)) query: ListMembersQuery): Promise<Page<UserDto>> {
+    return this.members.list(workspaceId, query);
   }
 
   @Post()

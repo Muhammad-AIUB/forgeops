@@ -188,7 +188,7 @@ describe('LoginPage', () => {
   });
 
   it('rejects next= targets with control characters, backslashes or auth pages', async () => {
-    for (const next of ['/%09/evil.example', '/%5Cevil.example', '/invite', '/login?next=/x', 'https://evil.example/']) {
+    for (const next of ['/%09/evil.example', '/%5Cevil.example', '/invite', '/signup', '/login?next=/x', 'https://evil.example/']) {
       mockApi({ ...signedOut, ...dashboard, 'POST /auth/login': makeMe('OWNER') });
       const { router, unmount } = renderApp(`/login?next=${encodeURIComponent(decodeURIComponent(next))}`);
       await submitLogin(userEvent.setup());
@@ -239,11 +239,14 @@ describe('LoginPage', () => {
     expect(await screen.findByText('You have signed out.')).toBeInTheDocument();
   });
 
-  it('offers no public account creation link', async () => {
+  it('links to self-service sign-up and explains that invited members use their invitation link', async () => {
     mockApi(signedOut);
-    renderApp('/login');
+    const { router } = renderApp('/login');
+    const user = userEvent.setup();
     await screen.findByRole('button', { name: 'Sign in' });
-    expect(screen.queryByRole('link', { name: /sign up|create account|register/i })).not.toBeInTheDocument();
-    expect(screen.getByText(/Access is by invitation/)).toBeInTheDocument();
+    expect(screen.getByText(/Joining a team\? Open the invitation link/)).toBeInTheDocument();
+    await user.click(screen.getByRole('link', { name: 'Create an account' }));
+    await waitFor(() => expect(router.state.location.pathname).toBe('/signup'));
+    expect(await screen.findByRole('heading', { name: 'Create your account' })).toBeInTheDocument();
   });
 });

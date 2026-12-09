@@ -51,7 +51,10 @@ describe('database migrations', () => {
       'users',
       'workflow_versions',
       'workflows',
+      'workspaces',
     ]);
+    // An empty database gets no workspace: the first one is created by sign-up or the seed command (ADR-027).
+    expect((await pool.query(`select count(*)::int as n from workspaces`)).rows[0].n).toBe(0);
   });
 
   it('produces the same columns as the module schemas used by the other tests', async () => {
@@ -65,12 +68,13 @@ describe('database migrations', () => {
     expect(actual).toEqual(expected);
   });
 
-  it('produces the same Identity constraints and indexes as the module schemas (ADR-026)', async () => {
+  it('produces the same Identity constraints and indexes as the module schemas (ADR-026, ADR-027)', async () => {
     const reference = new Client({ connectionString: inject('databaseUrl') });
     await reference.connect();
     const constraints = `select conrelid::regclass::text as table_name, conname, pg_get_constraintdef(oid) as def from pg_constraint
-                         where conrelid in ('users'::regclass, 'user_invitations'::regclass) order by 1, 2`;
-    const indexes = `select tablename, indexname, indexdef from pg_indexes where tablename in ('users', 'user_invitations') order by 1, 2`;
+                         where conrelid in ('users'::regclass, 'user_invitations'::regclass, 'workspaces'::regclass) order by 1, 2`;
+    const indexes = `select tablename, indexname, indexdef from pg_indexes
+                     where tablename in ('users', 'user_invitations', 'workspaces', 'projects') order by 1, 2`;
     const expected = { constraints: (await reference.query(constraints)).rows, indexes: (await reference.query(indexes)).rows };
     await reference.end();
     const actual = { constraints: (await pool.query(constraints)).rows, indexes: (await pool.query(indexes)).rows };
@@ -79,7 +83,7 @@ describe('database migrations', () => {
       expect.arrayContaining(['users_email_normalized_check', 'user_invitations_email_normalized_check']),
     );
     expect(actual.indexes.map((i: { indexname: string }) => i.indexname)).toEqual(
-      expect.arrayContaining(['user_invitations_open_email_idx', 'user_invitations_invited_by_user_id_idx']),
+      expect.arrayContaining(['user_invitations_open_email_idx', 'user_invitations_invited_by_user_id_idx', 'projects_workspace_slug_uq']),
     );
   });
 
@@ -89,7 +93,7 @@ describe('database migrations', () => {
     await expect(pool.query(`delete from audit_events`)).rejects.toThrow(/append-only/);
 
     const { rows } = await pool.query<{ id: string }>(
-      `insert into workflows (name, created_by) values ('wf', gen_random_uuid()) returning id`,
+      `insert into workflows (name, created_by, workspace_id) values ('wf', gen_random_uuid(), gen_random_uuid()) returning id`,
     );
     await pool.query(
       `insert into workflow_versions (workflow_id, status, version_number, definition, registry_version, created_by, published_at)
@@ -101,8 +105,8 @@ describe('database migrations', () => {
 
   it('stores only known approval signal error codes (L4.3)', async () => {
     const { rows } = await pool.query<{ id: string; signal_last_error: string | null }>(
-      `insert into approval_requests (execution_id, workflow_id, workflow_name, version_number, step_id, step_name, activity_type, risk, simulated, step_inputs, requested_by, expires_at)
-       values (gen_random_uuid(), gen_random_uuid(), 'wf', 1, 's', 'S', 'core.log-message', 'low', true, '{}', gen_random_uuid(), now())
+      `insert into approval_requests (execution_id, workflow_id, workflow_name, version_number, step_id, step_name, activity_type, risk, simulated, step_inputs, requested_by, expires_at, workspace_id)
+       values (gen_random_uuid(), gen_random_uuid(), 'wf', 1, 's', 'S', 'core.log-message', 'low', true, '{}', gen_random_uuid(), now(), gen_random_uuid())
        returning id, signal_last_error`,
     );
     expect(rows[0]!.signal_last_error).toBeNull();
@@ -115,7 +119,7 @@ describe('database migrations', () => {
   });
 
   it('enforces positive draft revisions on a fresh database', async () => {
-    const { rows } = await pool.query<{ id: string }>(`insert into workflows (name, created_by) values ('rev', gen_random_uuid()) returning id`);
+    const { rows } = await pool.query<{ id: string }>(`insert into workflows (name, created_by, workspace_id) values ('rev', gen_random_uuid(), gen_random_uuid()) returning id`);
     const draft = await pool.query<{ revision: number }>(
       `insert into workflow_versions (workflow_id, status, definition, created_by) values ($1, 'DRAFT', '{"steps":[]}', gen_random_uuid()) returning revision`,
       [rows[0]!.id],
@@ -334,7 +338,7 @@ describe('ADR-026 user_invitations migration preflight', () => {
     expect(await state()).toEqual({
       table: 'user_invitations',
       check: 1,
-      applied: 6,
+      applied: 7,
       emails: ['mixed@example.test', 'ok@example.test', 'padded@example.test'],
     });
   });
@@ -344,12 +348,86 @@ describe('ADR-026 user_invitations migration preflight', () => {
     try {
       await migrate(drizzle(upgrade), { migrationsFolder: oldFolder });
       await upgrade.query(`insert into users (email, display_name, password_hash, role) values ('kept@example.test', 'Kept', 'hash', 'OWNER')`);
-      const before = (await upgrade.query(`select * from users`)).rows;
+      const columns = 'id, email, display_name, password_hash, role, active, created_at, last_login_at';
+      const before = (await upgrade.query(`select ${columns} from users`)).rows;
       await migrate(drizzle(upgrade), { migrationsFolder: MIGRATIONS });
-      expect((await upgrade.query(`select * from users`)).rows).toEqual(before);
+      expect((await upgrade.query(`select ${columns} from users`)).rows).toEqual(before);
       expect((await upgrade.query(`select count(*)::int as n from user_invitations`)).rows[0].n).toBe(0);
     } finally {
       await upgrade.end();
     }
+  });
+});
+
+/**
+ * ADR-027 upgrade path (0006): an existing installation was one shared workspace. Every existing row moves into a
+ * single "Default workspace" without changing who can do what: same users, roles, passwords and memberships, and
+ * every Owner still sees the same audit history.
+ */
+describe('ADR-027 workspaces migration on an existing database', () => {
+  const BEFORE_0006 = [
+    '0000_initial_schema',
+    '0001_db_guards',
+    '0002_draft_revision',
+    '0003_approval_decision_signal_outbox',
+    '0004_approval_signal_last_error',
+    '0005_user_invitations',
+  ];
+  let pool: Pool;
+  let oldFolder: string;
+
+  beforeAll(async () => {
+    pool = await freshDatabase('forgeops_migration_upgrade_0006');
+    oldFolder = migrationsUpTo(BEFORE_0006);
+  });
+  afterAll(async () => {
+    await pool.end();
+    rmSync(oldFolder, { recursive: true, force: true });
+  });
+
+  it('moves every existing row into one default workspace and keeps users, roles and audit facts unchanged', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: oldFolder });
+    const owner = (
+      await pool.query<{ id: string }>(
+        `insert into users (email, display_name, password_hash, role) values ('owner@example.test', 'Owner', 'hash', 'OWNER') returning id`,
+      )
+    ).rows[0]!.id;
+    await pool.query(`insert into users (email, display_name, password_hash, role, active) values ('op@example.test', 'Op', 'hash', 'OPERATOR', false)`);
+    await pool.query(
+      `insert into user_invitations (email, role, token_hash, invited_by_user_id, expires_at) values ('new@example.test', 'OPERATOR', 'h1', $1, now() + interval '1 day')`,
+      [owner],
+    );
+    await pool.query(`insert into projects (name, slug, created_by) values ('Core', 'core', $1)`, [owner]);
+    await pool.query(`insert into workflows (name, created_by) values ('wf', $1)`, [owner]);
+    await pool.query(
+      `insert into approval_requests (execution_id, workflow_id, workflow_name, version_number, step_id, step_name, activity_type, risk, simulated, step_inputs, requested_by, expires_at)
+       values (gen_random_uuid(), gen_random_uuid(), 'wf', 1, 's', 'S', 'core.log-message', 'low', true, '{}', $1, now())`,
+      [owner],
+    );
+    await pool.query(`insert into audit_events (action, target_type) values ('legacy.event', 'test')`);
+    const userColumns = 'id, email, display_name, password_hash, role, active';
+    const usersBefore = (await pool.query(`select ${userColumns} from users order by email`)).rows;
+    const auditBefore = (await pool.query(`select id, action, target_type, occurred_at from audit_events`)).rows;
+
+    await migrate(drizzle(pool), { migrationsFolder: MIGRATIONS });
+
+    const workspaces = (await pool.query<{ id: string; name: string }>(`select id, name from workspaces`)).rows;
+    expect(workspaces).toEqual([{ id: expect.any(String), name: 'Default workspace' }]);
+    const legacy = workspaces[0]!.id;
+    for (const table of ['users', 'user_invitations', 'projects', 'workflows', 'approval_requests', 'audit_events']) {
+      const { rows } = await pool.query(`select distinct workspace_id from ${table}`);
+      expect(rows, table).toEqual([{ workspace_id: legacy }]);
+    }
+    expect((await pool.query(`select ${userColumns} from users order by email`)).rows).toEqual(usersBefore);
+    expect((await pool.query(`select id, action, target_type, occurred_at from audit_events`)).rows).toEqual(auditBefore);
+    // The append-only guard is back on after the backfill.
+    await expect(pool.query(`update audit_events set action = 'changed'`)).rejects.toThrow(/append-only/);
+    // New rows must name a workspace, and the same project slug may now exist once per workspace.
+    await expect(pool.query(`insert into projects (name, slug, created_by) values ('X', 'x', $1)`, [owner])).rejects.toThrow(/null/);
+    const other = (await pool.query<{ id: string }>(`insert into workspaces (name) values ('Other') returning id`)).rows[0]!.id;
+    await pool.query(`insert into projects (name, slug, created_by, workspace_id) values ('Core', 'core', $1, $2)`, [owner, other]);
+    await expect(
+      pool.query(`insert into projects (name, slug, created_by, workspace_id) values ('Core 2', 'core', $1, $2)`, [owner, legacy]),
+    ).rejects.toThrow(/projects_workspace_slug_uq/);
   });
 });

@@ -72,8 +72,8 @@ describe('ADR-026 — Owner invitation management', () => {
     const expires = new Date(Date.now() + expiresIn);
     const { rows } = await ctx.pool.query<{ id: string }>(
       `insert into user_invitations (email, role, token_hash, invited_by_user_id, created_at, expires_at,
-         accepted_at, accepted_user_id, revoked_at, revoked_by_user_id, revoked_reason)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
+         accepted_at, accepted_user_id, revoked_at, revoked_by_user_id, revoked_reason, workspace_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, (select workspace_id from users where id = $4)) returning id`,
       [
         f.email ?? `fixture${seq}@example.test`,
         f.role ?? 'OPERATOR',
@@ -94,8 +94,9 @@ describe('ADR-026 — Owner invitation management', () => {
   /** Inserts `n` PENDING invitations in one statement. */
   const insertPending = async (n: number): Promise<void> => {
     await ctx.pool.query(
-      `insert into user_invitations (email, role, token_hash, invited_by_user_id, expires_at)
-       select 'bulk' || g || '@example.test', 'OPERATOR', md5(random()::text || g) || md5(g::text), $1, now() + interval '72 hours'
+      `insert into user_invitations (email, role, token_hash, invited_by_user_id, expires_at, workspace_id)
+       select 'bulk' || g || '@example.test', 'OPERATOR', md5(random()::text || g) || md5(g::text), $1, now() + interval '72 hours',
+         (select workspace_id from users where id = $1)
        from generate_series(1, $2::int) g`,
       [ownerId, n],
     );

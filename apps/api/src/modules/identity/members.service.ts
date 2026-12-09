@@ -3,7 +3,7 @@ import { and, asc, count, eq, ilike, or, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
 import { EMAIL_TAKEN, emailSchema, type CreateMemberRequest, type listMembersQuerySchema, type Page, type Role, type UpdateMemberRequest, type UserDto } from '@forgeops/contracts';
 import { DRIZZLE, type Database, type Tx } from '../../common/database/database.module';
-import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
+import { workspaceOf, type AuthUser, type RequestContext } from '../../common/auth/auth-user';
 import { AppError } from '../../common/errors/app-error';
 import { offsetOf, toPage } from '../../common/http/pagination';
 import { AuditService } from '../audit/audit.service';
@@ -14,11 +14,16 @@ import { SessionsService } from './sessions.service';
 
 export type ListMembersQuery = z.output<typeof listMembersQuerySchema>;
 
-/** How a member was created; recorded as `via` in the `member.created` audit metadata (ADR-026 §7). */
-export type MemberCreatedVia = 'direct' | 'invitation';
+/**
+ * How a member was created; recorded as `via` in the `member.created` audit metadata (ADR-026 §7, ADR-027):
+ * `direct` by an Owner, `invitation` by accepting one, `signup` as the first Owner of a new workspace.
+ */
+export type MemberCreatedVia = 'direct' | 'invitation' | 'signup';
 
 /** Input of MembersService.insertMember. The password is already hashed (Argon2id), outside the transaction. */
 export interface NewMember {
+  /** The workspace the user joins; it must already exist in the caller's transaction (ADR-027). */
+  workspaceId: string;
   email: string;
   displayName: string;
   role: Role;
@@ -39,7 +44,8 @@ function isUniqueViolation(err: unknown): boolean {
 
 /**
  * Team and role management (Feature 02, ADR-009). Owner-only; the controller enforces `member:manage`.
- * Invariants: at least one active Owner always remains; an Owner cannot deactivate themself.
+ * Every operation is limited to the caller's workspace (ADR-027): a member of another workspace is "not found".
+ * Invariants: at least one active Owner always remains in each workspace; an Owner cannot deactivate themself.
  * Role changes take effect on the next request because SessionsService re-reads the role every time.
  */
 @Injectable()
@@ -51,15 +57,15 @@ export class MembersService {
     private readonly audit: AuditService,
   ) {}
 
-  async list(query: ListMembersQuery): Promise<Page<UserDto>> {
-    const conditions: SQL[] = [];
+  async list(workspaceId: string, query: ListMembersQuery): Promise<Page<UserDto>> {
+    const conditions: SQL[] = [eq(users.workspaceId, workspaceId)];
     if (query.q) {
       const pattern = likePattern(query.q);
       conditions.push(or(ilike(users.email, pattern), ilike(users.displayName, pattern))!);
     }
     if (query.role) conditions.push(eq(users.role, query.role));
     if (query.active) conditions.push(eq(users.active, query.active === 'true'));
-    const where = conditions.length > 0 ? and(...conditions) : undefined;
+    const where = and(...conditions);
 
     const [rows, totals] = await Promise.all([
       this.db
@@ -81,8 +87,9 @@ export class MembersService {
     if (existing) throw this.emailTaken();
 
     const passwordHash = await this.passwords.hash(input.initialPassword);
+    const workspaceId = workspaceOf(ctx);
     const row = await this.db.transaction((tx) =>
-      this.insertMember(tx, { email, displayName: input.displayName, role: input.role, passwordHash }, ctx, 'direct'),
+      this.insertMember(tx, { workspaceId, email, displayName: input.displayName, role: input.role, passwordHash }, ctx, 'direct'),
     );
     return toUserDto(row);
   }
@@ -94,7 +101,8 @@ export class MembersService {
    * commits: any error (including EMAIL_TAKEN) rolls the caller's whole transaction back.
    *
    * Actor of `member.created`: `ctx.actor` for `direct` (the Owner); the new user themself for `invitation`
-   * (ADR-026 §9), since an invitee has no session. `via` is recorded in the audit metadata.
+   * (ADR-026 §9) and `signup` (ADR-027), since they have no session yet. `via` is recorded in the audit metadata.
+   * Email uniqueness is global: one account per email across all workspaces, because sign-in is by email alone.
    */
   async insertMember(tx: Tx, input: NewMember, ctx: RequestContext, via: MemberCreatedVia): Promise<UserRow> {
     const email = emailSchema.parse(input.email);
@@ -105,7 +113,7 @@ export class MembersService {
     try {
       [created] = (await tx
         .insert(users)
-        .values({ email, displayName: input.displayName, passwordHash: input.passwordHash, role: input.role })
+        .values({ workspaceId: input.workspaceId, email, displayName: input.displayName, passwordHash: input.passwordHash, role: input.role })
         .returning()) as [UserRow];
     } catch (err) {
       // A concurrent creation of the same email that the check above could not see yet loses on the unique index.
@@ -115,7 +123,8 @@ export class MembersService {
     }
     await this.audit.record(
       {
-        actor: via === 'invitation' ? { id: created.id, name: created.displayName } : ctx.actor,
+        workspaceId: input.workspaceId,
+        actor: via === 'direct' ? ctx.actor : { id: created.id, name: created.displayName },
         action: 'member.created',
         targetType: 'user',
         targetId: created.id,
@@ -129,9 +138,10 @@ export class MembersService {
   }
 
   async update(id: string, input: UpdateMemberRequest, ctx: RequestContext): Promise<UserDto> {
+    const workspaceId = workspaceOf(ctx);
     const row = await this.db.transaction(async (tx) => {
-      const activeOwners = await this.lockActiveOwners(tx);
-      const target = await this.lockUser(tx, id);
+      const activeOwners = await this.lockActiveOwners(tx, workspaceId);
+      const target = await this.lockUser(tx, workspaceId, id);
 
       const roleChanged = input.role !== undefined && input.role !== target.role;
       const nameChanged = input.displayName !== undefined && input.displayName !== target.displayName;
@@ -149,6 +159,7 @@ export class MembersService {
       if (nameChanged) {
         await this.audit.record(
           {
+            workspaceId,
             actor: ctx.actor,
             action: 'member.updated',
             targetType: 'user',
@@ -162,6 +173,7 @@ export class MembersService {
       if (roleChanged) {
         await this.audit.record(
           {
+            workspaceId,
             actor: ctx.actor,
             action: 'member.role_changed',
             targetType: 'user',
@@ -182,9 +194,10 @@ export class MembersService {
     if (id === actor.id) {
       throw AppError.conflict('CANNOT_DEACTIVATE_SELF', 'You cannot deactivate your own account.');
     }
+    const workspaceId = workspaceOf(ctx);
     const row = await this.db.transaction(async (tx) => {
-      const activeOwners = await this.lockActiveOwners(tx);
-      const target = await this.lockUser(tx, id);
+      const activeOwners = await this.lockActiveOwners(tx, workspaceId);
+      const target = await this.lockUser(tx, workspaceId, id);
       if (!target.active) return target;
       if (target.role === 'OWNER' && activeOwners.length <= 1) throw this.lastOwner();
 
@@ -192,6 +205,7 @@ export class MembersService {
       await this.sessions.revokeAllForUser(id, 'user_deactivated', undefined, tx);
       await this.audit.record(
         {
+          workspaceId,
           actor: ctx.actor,
           action: 'member.deactivated',
           targetType: 'user',
@@ -208,12 +222,14 @@ export class MembersService {
   }
 
   async reactivate(id: string, ctx: RequestContext): Promise<UserDto> {
+    const workspaceId = workspaceOf(ctx);
     const row = await this.db.transaction(async (tx) => {
-      const target = await this.lockUser(tx, id);
+      const target = await this.lockUser(tx, workspaceId, id);
       if (target.active) return target;
       const [updated] = await tx.update(users).set({ active: true, updatedAt: new Date() }).where(eq(users.id, id)).returning();
       await this.audit.record(
         {
+          workspaceId,
           actor: ctx.actor,
           action: 'member.reactivated',
           targetType: 'user',
@@ -230,22 +246,28 @@ export class MembersService {
   }
 
   /**
-   * Locks every active Owner row (in id order, so concurrent callers cannot deadlock). Two concurrent
+   * Locks every active Owner row of the workspace (in id order, so concurrent callers cannot deadlock). Two concurrent
    * demotions/deactivations serialise here; the second re-evaluates after the first commits and sees
    * only the remaining Owner, so the last Owner can never be removed.
    */
-  private async lockActiveOwners(tx: Tx): Promise<string[]> {
+  private async lockActiveOwners(tx: Tx, workspaceId: string): Promise<string[]> {
     const rows = await tx
       .select({ id: users.id })
       .from(users)
-      .where(and(eq(users.role, 'OWNER'), eq(users.active, true)))
+      .where(and(eq(users.workspaceId, workspaceId), eq(users.role, 'OWNER'), eq(users.active, true)))
       .orderBy(asc(users.id))
       .for('update');
     return rows.map((r) => r.id);
   }
 
-  private async lockUser(tx: Tx, id: string): Promise<UserRow> {
-    const [row] = await tx.select().from(users).where(eq(users.id, id)).limit(1).for('update');
+  /** A user of another workspace is reported exactly like a missing one (ADR-027). */
+  private async lockUser(tx: Tx, workspaceId: string, id: string): Promise<UserRow> {
+    const [row] = await tx
+      .select()
+      .from(users)
+      .where(and(eq(users.id, id), eq(users.workspaceId, workspaceId)))
+      .limit(1)
+      .for('update');
     if (!row) throw AppError.notFound('Member');
     return row;
   }

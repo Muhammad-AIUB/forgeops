@@ -17,6 +17,8 @@ export const executions = pgTable(
   'executions',
   {
     id: uuid('id').primaryKey(),
+    /** Owning workspace (ADR-027): a stored identifier, no cross-module foreign key (ADR-003). Every read is scoped by it. */
+    workspaceId: uuid('workspace_id').notNull(),
     workflowId: uuid('workflow_id').notNull(),
     workflowVersionId: uuid('workflow_version_id').notNull(),
     versionNumber: integer('version_number').notNull(),
@@ -48,6 +50,7 @@ export const executions = pgTable(
     uniqueIndex('executions_idempotency_uq').on(t.triggeredBy, t.idempotencyKey).where(sql`${t.idempotencyKey} is not null`),
     index('executions_status_idx').on(t.status),
     index('executions_created_idx').on(t.createdAt),
+    index('executions_workspace_created_idx').on(t.workspaceId, t.createdAt),
     index('executions_workflow_idx').on(t.workflowId),
     index('executions_project_idx').on(t.projectId),
   ],

@@ -71,17 +71,31 @@ export async function resetDatabase(pool: Pool): Promise<void> {
 
 let hashCache: string | undefined;
 
-/** Inserts a user directly (test fixture only). All fixture users share TEST_PASSWORD. */
+/** Workspace every fixture user joins unless the test names another one (the pre-signup shared workspace). */
+export const TEST_WORKSPACE_ID = '00000000-0000-4000-8000-00000000a001';
+
+/** Creates a workspace directly (test fixture only); with an id, creating it again is a no-op. */
+export async function createWorkspace(pool: Pool, input: { id?: string; name?: string } = {}): Promise<string> {
+  const { rows } = await pool.query<{ id: string }>(
+    `insert into workspaces (id, name) values (coalesce($1::uuid, gen_random_uuid()), $2)
+     on conflict (id) do update set name = workspaces.name returning id`,
+    [input.id ?? null, input.name ?? 'Test workspace'],
+  );
+  return rows[0]!.id;
+}
+
+/** Inserts a user directly (test fixture only). All fixture users share TEST_PASSWORD and, by default, TEST_WORKSPACE_ID. */
 export async function createUser(
   pool: Pool,
-  input: { email: string; role: Role; displayName?: string; active?: boolean },
-): Promise<{ id: string; email: string }> {
+  input: { email: string; role: Role; displayName?: string; active?: boolean; workspaceId?: string },
+): Promise<{ id: string; email: string; workspaceId: string }> {
   hashCache ??= await hash(TEST_PASSWORD, { algorithm: Algorithm.Argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 });
+  const workspaceId = input.workspaceId ?? (await createWorkspace(pool, { id: TEST_WORKSPACE_ID }));
   const { rows } = await pool.query<{ id: string }>(
-    `insert into users (email, display_name, password_hash, role, active) values ($1, $2, $3, $4, $5) returning id`,
-    [input.email.toLowerCase(), input.displayName ?? input.email.split('@')[0], hashCache, input.role, input.active ?? true],
+    `insert into users (email, display_name, password_hash, role, active, workspace_id) values ($1, $2, $3, $4, $5, $6) returning id`,
+    [input.email.toLowerCase(), input.displayName ?? input.email.split('@')[0], hashCache, input.role, input.active ?? true, workspaceId],
   );
-  return { id: rows[0]!.id, email: input.email.toLowerCase() };
+  return { id: rows[0]!.id, email: input.email.toLowerCase(), workspaceId };
 }
 
 export interface Session {

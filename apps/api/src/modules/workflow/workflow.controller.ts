@@ -21,7 +21,7 @@ import {
   type WorkflowVersionDto,
 } from '@forgeops/contracts';
 import type { RequestContext } from '../../common/auth/auth-user';
-import { ReqContext, RequirePermissions } from '../../common/auth/decorators';
+import { ReqContext, RequirePermissions, WorkspaceId } from '../../common/auth/decorators';
 import { UuidParamPipe, ZodPipe } from '../../common/validation/zod.pipe';
 import { WorkflowService, type CreateWorkflowInput, type ListWorkflowsQuery } from './workflow.service';
 
@@ -44,8 +44,8 @@ export class WorkflowController {
   constructor(private readonly workflows: WorkflowService) {}
 
   @Get()
-  list(@Query(new ZodPipe(listWorkflowsQuerySchema)) query: ListWorkflowsQuery): Promise<Page<WorkflowSummaryDto>> {
-    return this.workflows.list(query);
+  list(@WorkspaceId() workspaceId: string, @Query(new ZodPipe(listWorkflowsQuerySchema)) query: ListWorkflowsQuery): Promise<Page<WorkflowSummaryDto>> {
+    return this.workflows.list(workspaceId, query);
   }
 
   @Post()
@@ -55,8 +55,8 @@ export class WorkflowController {
   }
 
   @Get(':id')
-  get(@Param('id', workflowIdPipe) id: string): Promise<WorkflowDetailDto> {
-    return this.workflows.get(id);
+  get(@WorkspaceId() workspaceId: string, @Param('id', workflowIdPipe) id: string): Promise<WorkflowDetailDto> {
+    return this.workflows.get(workspaceId, id);
   }
 
   @Patch(':id')
@@ -88,15 +88,18 @@ export class WorkflowController {
 
   @Get(':id/versions')
   listVersions(
+    @WorkspaceId() workspaceId: string,
     @Param('id', workflowIdPipe) id: string,
     @Query(new ZodPipe(paginationQuerySchema)) query: PaginationQuery,
   ): Promise<Page<WorkflowVersionDto>> {
-    return this.workflows.listVersions(id, query);
+    return this.workflows.listVersions(workspaceId, id, query);
   }
 
   @Get(':id/versions/:versionId')
-  getVersion(@Param('id', workflowIdPipe) id: string, @Param('versionId', versionIdPipe) versionId: string): Promise<WorkflowVersionDto> {
-    return this.workflows.getVersion(id, versionId);
+  getVersion(
+    @WorkspaceId() workspaceId: string,
+    @Param('id', workflowIdPipe) id: string, @Param('versionId', versionIdPipe) versionId: string): Promise<WorkflowVersionDto> {
+    return this.workflows.getVersion(workspaceId, id, versionId);
   }
 
   /** Publishes the current draft as the next immutable version (201). */
@@ -135,9 +138,10 @@ export class WorkflowController {
   @HttpCode(200)
   @RequirePermissions('workflow:edit')
   validateDraft(
+    @WorkspaceId() workspaceId: string,
     @Param('id', workflowIdPipe) id: string,
     @Body(new ZodPipe(validateDraftRequestSchema)) body: z.output<typeof validateDraftRequestSchema>,
   ): Promise<DefinitionValidationDto> {
-    return this.workflows.validateDraft(id, body.definition);
+    return this.workflows.validateDraft(workspaceId, id, body.definition);
   }
 }

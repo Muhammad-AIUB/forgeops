@@ -4,11 +4,12 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import { emailSchema, passwordSchema, displayNameSchema } from '@forgeops/contracts';
 import { loadConfig } from '../config/config';
-import { users } from '../../modules/identity/identity.schema';
+import { users, workspaces } from '../../modules/identity/identity.schema';
 import { auditEvents } from '../../modules/audit/audit.schema';
 
 /**
- * Creates the first Owner account on an empty database (there is no public sign-up).
+ * Optional operator bootstrap: creates a first workspace and its Owner on an empty database. Not needed for normal use,
+ * since anyone can sign up and get their own workspace (ADR-027); kept for self-operated installations.
  * Reads BOOTSTRAP_OWNER_EMAIL, BOOTSTRAP_OWNER_PASSWORD and BOOTSTRAP_OWNER_NAME from the environment.
  * Does nothing if any user already exists. Never prints the password.
  */
@@ -27,17 +28,25 @@ async function main(): Promise<void> {
       return;
     }
     const passwordHash = await hash(password, { algorithm: Algorithm.Argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 });
-    const [owner] = await db.insert(users).values({ email, displayName, passwordHash, role: 'OWNER' }).returning({ id: users.id });
-    await db.insert(auditEvents).values({
-      actorId: null,
-      actorName: 'system',
-      action: 'member.bootstrap_owner_created',
-      targetType: 'user',
-      targetId: owner!.id,
-      severity: 'security',
-      metadata: { email },
+    const owner = await db.transaction(async (tx) => {
+      const [workspace] = await tx.insert(workspaces).values({ name: 'Default workspace' }).returning({ id: workspaces.id });
+      const [created] = await tx
+        .insert(users)
+        .values({ workspaceId: workspace!.id, email, displayName, passwordHash, role: 'OWNER' })
+        .returning({ id: users.id });
+      await tx.insert(auditEvents).values({
+        workspaceId: workspace!.id,
+        actorId: null,
+        actorName: 'system',
+        action: 'member.bootstrap_owner_created',
+        targetType: 'user',
+        targetId: created!.id,
+        severity: 'security',
+        metadata: { email },
+      });
+      return created;
     });
-    console.log(`Created Owner account for ${email}.`);
+    console.log(`Created Owner account for ${email} (id ${owner!.id}).`);
   } finally {
     await pool.end();
   }

@@ -8,6 +8,7 @@
 - **Revised:** 2026-12-07, final narrow review: the pending cap is described as a globally coordinated, transaction-backed cap with a mandatory locking protocol (§8.1), not a database constraint; consistency fixes to derived status, revocation, retention wording and audit atomicity (§2, §2.2, §6, §7, §9, §13).
 - **Scope:** MVP (Identity module)
 - **Amends:** nothing. ADR-009 and ADR-010 are unchanged; this ADR adds a second, Owner-controlled way to create a user.
+- **Amended by:** [ADR-027](027-workspaces-and-self-service-signup.md) (2026-12-09). Public self-service sign-up now exists, but it always creates a new, separate workspace; joining an existing workspace still needs an Owner (direct creation or an invitation, as decided here). An invitation adds the new user to the inviting Owner's workspace. The open-invitation unique index and the pending cap are per workspace. Statements below that say there is no public sign-up describe the state before ADR-027 and are kept as the historical record.
 
 ## Context
 
@@ -16,7 +17,7 @@ Accounts are created in two ways today:
 1. **Bootstrap.** `apps/api/src/common/database/seed.ts` creates the first Owner on an empty database from `BOOTSTRAP_OWNER_*` variables.
 2. **Direct member creation.** `POST /api/v1/members` (`MembersController`, permission `member:manage`, Owner only) creates a user with an Owner-chosen `initialPassword`, in one transaction with a `member.created` audit event (`MembersService.create`).
 
-There is no public sign-up, and the login page says so. The owner wants a Sign Up path on the login page, without opening public self-registration.
+There is no public sign-up, and the login page says so *(superseded by ADR-027)*. The owner wants a Sign Up path on the login page, without opening public self-registration.
 
 Problems with direct creation that an invitation solves:
 
@@ -238,7 +239,7 @@ Successful changes are audited through `AuditService` in the same transaction as
 ### 10. Frontend
 
 - **Shared auth layout.** The brand panel and card from `LoginPage.tsx` move into a shared `AuthLayout` component used by both pages, so Login and invitation acceptance look the same.
-- **Login page.** No public Sign Up button. The footnote changes to: "Access is by invitation. If a workspace Owner invited you, open the invitation link you received."
+- **Login page.** No public Sign Up button. The footnote changes to: "Access is by invitation. If a workspace Owner invited you, open the invitation link you received." *(Superseded by ADR-027 §5: the login page links to `/signup` and tells people joining a team to use their invitation link.)*
 - **New public route `/invite`** (`AcceptInvitationPage`, outside the auth guard, like `/login`):
   1. read the fragment token and remove it from the address bar before anything else runs (§13); no token → the invalid-link state;
   2. `GET /auth/csrf`, then `POST /auth/invitations/preview`;
@@ -290,7 +291,7 @@ The raw token exists in four places only: the create response, the Owner's scree
 
 ## Alternatives Considered
 
-- **Public self-registration.** Rejected: anyone could create an account, and the Owner/Operator split (ADR-009) would depend on a default role chosen for strangers.
+- **Public self-registration.** Rejected: anyone could create an account, and the Owner/Operator split (ADR-009) would depend on a default role chosen for strangers. *(Revisited in ADR-027: with per-workspace isolation, a self-registered user becomes Owner of a new, empty workspace only, so no default role is granted in anyone else's workspace.)*
 - **Self-registration with Owner approval** (sign up, then wait to be approved). Rejected: still lets anyone create records and request access; the request goals are met with less exposure by invitations.
 - **Email delivery of invitations.** Not chosen now: needs a mail provider, a sender domain and secrets, against the $0 budget. Can be added later on top of this design, since the token, table and endpoints stay the same.
 - **Token in the query string or path.** Rejected: would be written to request logs and could leak through history or proxies. The fragment avoids both.

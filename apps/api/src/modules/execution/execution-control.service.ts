@@ -191,6 +191,7 @@ export class ExecutionControlService {
         if (existing.resultHash === resultHash) return { applied: false, duplicate: 'identical' as const };
         await this.audit.record(
           {
+            workspaceId: row.workspaceId,
             actor: null,
             action: 'execution.step_result_conflict',
             targetType: 'execution',
@@ -325,7 +326,13 @@ export class ExecutionControlService {
         cancelRequested: row.cancelRequestedAt !== null,
         source: evidence.source,
       };
-      const auditBase = { actor: evidence.actor ?? null, targetType: 'execution', targetId: row.id, requestId: evidence.requestId ?? null };
+      const auditBase = {
+        workspaceId: row.workspaceId,
+        actor: evidence.actor ?? null,
+        targetType: 'execution',
+        targetId: row.id,
+        requestId: evidence.requestId ?? null,
+      };
       if (isTerminalExecutionStatus(row.status)) {
         await this.audit.record(
           { ...auditBase, action: 'execution.reconciliation_skipped', outcome: 'success', severity: 'info', metadata: { ...metadata, reason: 'already_terminal' } },
@@ -462,6 +469,7 @@ export class ExecutionControlService {
   ): Promise<void> {
     await this.audit.record(
       {
+        workspaceId: row.workspaceId,
         actor: null,
         action,
         targetType: 'execution',

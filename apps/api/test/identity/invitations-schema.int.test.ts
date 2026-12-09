@@ -8,7 +8,7 @@ import {
   invitationStatusSql,
   invitationTerminalAtSql,
 } from '../../src/modules/identity/invitation-status';
-import { createUser, resetDatabase } from '../support/test-app';
+import { createUser, resetDatabase, TEST_WORKSPACE_ID } from '../support/test-app';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -55,8 +55,8 @@ describe('ADR-026 invitation schema', () => {
     const now = Date.now();
     const { rows } = await pool.query<{ id: string }>(
       `insert into user_invitations (email, role, token_hash, invited_by_user_id, created_at, expires_at,
-         accepted_at, accepted_user_id, revoked_at, revoked_by_user_id, revoked_reason)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
+         accepted_at, accepted_user_id, revoked_at, revoked_by_user_id, revoked_reason, workspace_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, (select workspace_id from users where id = $4)) returning id`,
       [
         f.email ?? `invitee-${seq}@example.test`,
         f.role ?? 'OPERATOR',
@@ -77,7 +77,10 @@ describe('ADR-026 invitation schema', () => {
   describe('email normalisation (ADR-026 §2.1)', () => {
     it('users: only trimmed, lower-cased emails can be stored, so case variants cannot coexist', async () => {
       const insertUser = (email: string) =>
-        pool.query(`insert into users (email, display_name, password_hash, role) values ($1, 'X', 'hash', 'OPERATOR')`, [email]);
+        pool.query(`insert into users (email, display_name, password_hash, role, workspace_id) values ($1, 'X', 'hash', 'OPERATOR', $2)`, [
+          email,
+          TEST_WORKSPACE_ID,
+        ]);
       // ADR-026 §2.1 rule is lower(btrim(email)); PostgreSQL btrim() strips spaces only. Other whitespace is removed
       // earlier by emailSchema (JavaScript trim) on every application write path.
       for (const bad of ['A@x.io', ' a@x.io', 'a@x.io ', 'a@X.IO']) {
@@ -133,12 +136,14 @@ describe('ADR-026 invitation schema', () => {
 
     it('keeps token hashes unique and the inviting user referenced (on delete restrict)', async () => {
       await pool.query(
-        `insert into user_invitations (email, role, token_hash, invited_by_user_id, expires_at) values ('t1@x.io', 'OPERATOR', 'same', $1, now() + interval '1 hour')`,
+        `insert into user_invitations (email, role, token_hash, invited_by_user_id, expires_at, workspace_id)
+         values ('t1@x.io', 'OPERATOR', 'same', $1, now() + interval '1 hour', (select workspace_id from users where id = $1))`,
         [ownerId],
       );
       await expect(
         pool.query(
-          `insert into user_invitations (email, role, token_hash, invited_by_user_id, expires_at) values ('t2@x.io', 'OPERATOR', 'same', $1, now() + interval '1 hour')`,
+          `insert into user_invitations (email, role, token_hash, invited_by_user_id, expires_at, workspace_id)
+           values ('t2@x.io', 'OPERATOR', 'same', $1, now() + interval '1 hour', (select workspace_id from users where id = $1))`,
           [ownerId],
         ),
       ).rejects.toThrow(/user_invitations_token_hash_unique/);
@@ -180,7 +185,7 @@ describe('ADR-026 invitation schema', () => {
       await insertInvite({ email: 'one@x.io', ...revoked });
       await insertInvite({ email: 'one@x.io', ...revoked });
       const index = await pool.query<{ indexdef: string }>(`select indexdef from pg_indexes where indexname = 'user_invitations_open_email_idx'`);
-      expect(index.rows[0]!.indexdef).toMatch(/UNIQUE INDEX .* \(email\) WHERE \(\(accepted_at IS NULL\) AND \(revoked_at IS NULL\)\)/);
+      expect(index.rows[0]!.indexdef).toMatch(/UNIQUE INDEX .* \(workspace_id, email\) WHERE \(\(accepted_at IS NULL\) AND \(revoked_at IS NULL\)\)/);
     });
   });
 

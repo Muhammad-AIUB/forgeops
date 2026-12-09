@@ -32,14 +32,15 @@ export function toAuditEventDto(row: AuditEventRow): AuditEventDto {
 export class AuditQueryService {
   constructor(@Inject(DRIZZLE) private readonly db: Database) {}
 
-  async list(query: ListAuditEventsQuery): Promise<Page<AuditEventDto>> {
+  /** Events of one workspace only (ADR-027); platform events with no workspace are never listed. */
+  async list(workspaceId: string, query: ListAuditEventsQuery): Promise<Page<AuditEventDto>> {
     const from = query.from ? new Date(query.from) : undefined;
     const to = query.to ? new Date(query.to) : undefined;
     if (from && to && from.getTime() > to.getTime()) {
       throw AppError.badRequest('VALIDATION_FAILED', 'The request is invalid.', [{ path: 'from', message: '`from` must not be after `to`' }]);
     }
 
-    const conditions: SQL[] = [];
+    const conditions: SQL[] = [eq(auditEvents.workspaceId, workspaceId)];
     if (query.actorId) conditions.push(eq(auditEvents.actorId, query.actorId));
     if (query.action) conditions.push(eq(auditEvents.action, query.action));
     if (query.targetType) conditions.push(eq(auditEvents.targetType, query.targetType));
@@ -47,7 +48,7 @@ export class AuditQueryService {
     if (query.severity) conditions.push(eq(auditEvents.severity, query.severity));
     if (from) conditions.push(gte(auditEvents.occurredAt, from));
     if (to) conditions.push(lte(auditEvents.occurredAt, to));
-    const where = conditions.length > 0 ? and(...conditions) : undefined;
+    const where = and(...conditions);
 
     const [rows, totals] = await Promise.all([
       this.db

@@ -110,7 +110,9 @@ export function safeNextPath(next: string | null | undefined): string {
   // eslint-disable-next-line no-control-regex
   if (/[\\\u0000-\u001f\u007f]/.test(next)) return '/';
   const pathname = next.split(/[?#]/, 1)[0]!.toLowerCase();
-  if (pathname === '/login' || pathname.startsWith('/login/') || pathname === '/invite' || pathname.startsWith('/invite/')) return '/';
+  for (const authPage of ['/login', '/signup', '/invite']) {
+    if (pathname === authPage || pathname.startsWith(`${authPage}/`)) return '/';
+  }
   return next;
 }
 

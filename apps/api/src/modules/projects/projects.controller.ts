@@ -8,7 +8,7 @@ import {
   type UpdateProjectRequest,
 } from '@forgeops/contracts';
 import type { RequestContext } from '../../common/auth/auth-user';
-import { ReqContext, RequirePermissions } from '../../common/auth/decorators';
+import { ReqContext, RequirePermissions, WorkspaceId } from '../../common/auth/decorators';
 import { UuidParamPipe, ZodPipe } from '../../common/validation/zod.pipe';
 import { ProjectsService, type CreateProjectInput, type ListProjectsQuery } from './projects.service';
 
@@ -21,8 +21,8 @@ export class ProjectsController {
   constructor(private readonly projects: ProjectsService) {}
 
   @Get()
-  list(@Query(new ZodPipe(listProjectsQuerySchema)) query: ListProjectsQuery): Promise<Page<ProjectDto>> {
-    return this.projects.list(query);
+  list(@WorkspaceId() workspaceId: string, @Query(new ZodPipe(listProjectsQuerySchema)) query: ListProjectsQuery): Promise<Page<ProjectDto>> {
+    return this.projects.list(workspaceId, query);
   }
 
   @Post()
@@ -32,8 +32,8 @@ export class ProjectsController {
   }
 
   @Get(':id')
-  get(@Param('id', projectIdPipe) id: string): Promise<ProjectDto> {
-    return this.projects.get(id);
+  get(@WorkspaceId() workspaceId: string, @Param('id', projectIdPipe) id: string): Promise<ProjectDto> {
+    return this.projects.get(workspaceId, id);
   }
 
   @Patch(':id')

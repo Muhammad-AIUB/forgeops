@@ -6,6 +6,11 @@ import type { ActorRef } from '../../common/auth/auth-user';
 import { auditEvents } from './audit.schema';
 
 export interface AuditRecordInput {
+  /**
+   * Workspace the event belongs to (ADR-027). Required so no call site can forget it; null only for platform events
+   * outside any workspace (unknown-email sign-in, unmatched invitation token, operator commands).
+   */
+  workspaceId: string | null;
   actor: ActorRef | null;
   action: string;
   targetType: string;
@@ -60,6 +65,7 @@ export class AuditService {
 
   async record(input: AuditRecordInput, tx?: DbOrTx): Promise<void> {
     await (tx ?? this.db).insert(auditEvents).values({
+      workspaceId: input.workspaceId,
       actorId: input.actor?.id ?? null,
       actorName: input.actor?.name ?? null,
       action: input.action,

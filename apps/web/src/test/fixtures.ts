@@ -31,6 +31,7 @@ export function makeMe(role: Role = 'OWNER'): MeDto {
     lastLoginAt: '2026-11-30T08:00:00.000Z',
     permissions: permissionsFor(role),
     sessionExpiresAt: '2026-11-30T20:00:00.000Z',
+    workspace: { id: '00000000-0000-4000-8000-00000000a001', name: 'Acme platform' },
   };
 }
 

@@ -180,6 +180,9 @@ function UserMenu() {
         <div className="min-w-0">
           <p className="truncate text-[13px] font-medium text-fg">{me.displayName}</p>
           <p className="truncate text-xs text-subtle">{me.email}</p>
+          <p className="mt-1 truncate text-xs text-muted" title="Workspace">
+            {me.workspace.name}
+          </p>
           <div className="mt-1.5">
             <RoleBadge role={me.role} />
           </div>

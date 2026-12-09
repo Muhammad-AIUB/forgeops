@@ -227,7 +227,7 @@ describe('ControlPlaneActivities.dispatchStep', () => {
       audit as unknown as AuditService,
       keys as unknown as DispatchKeyStore,
       client as unknown as WorkerRuntimeClient,
-      {} as ExecutionService,
+      { getWorkspaceId: vi.fn().mockResolvedValue('workspace-1') } as unknown as ExecutionService,
     );
   });
 
@@ -277,6 +277,7 @@ describe('ControlPlaneActivities.dispatchStep', () => {
     expect(execution.recordStepResult).not.toHaveBeenCalled();
     expect(audit.recordBounded).toHaveBeenCalledTimes(1);
     expect(audit.recordBounded.mock.calls[0]![0]).toMatchObject({
+      workspaceId: 'workspace-1',
       action: 'dispatch.invalid_result',
       severity: 'security',
       targetId: i.executionId,

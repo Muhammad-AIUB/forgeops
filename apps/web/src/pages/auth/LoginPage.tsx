@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router';
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router';
 import { ArrowRight, Info, Lock, Mail } from 'lucide-react';
 import { loginRequestSchema } from '@forgeops/contracts';
 import { useAuth, type LoginNotice } from '../../auth/AuthProvider';
@@ -160,9 +160,15 @@ export function LoginPage() {
         </form>
       </AuthCard>
 
-      <p className="animate-rise mt-5 text-balance text-center text-xs text-subtle" style={{ animationDelay: '120ms' }}>
-        Access is by invitation. If a workspace Owner invited you, open the invitation link you received.
-      </p>
+      <div className="animate-rise mt-5 space-y-1.5 text-balance text-center text-xs text-subtle" style={{ animationDelay: '120ms' }}>
+        <p className="text-sm text-muted">
+          New to ForgeOps?{' '}
+          <Link to="/signup" className="font-medium text-accent hover:underline">
+            Create an account
+          </Link>
+        </p>
+        <p>Joining a team? Open the invitation link a workspace Owner sent you instead of creating an account.</p>
+      </div>
     </AuthLayout>
   );
 }

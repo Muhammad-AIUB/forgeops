@@ -15,6 +15,8 @@ export const approvalRequests = pgTable(
   'approval_requests',
   {
     id: uuid('id').primaryKey().defaultRandom(),
+    /** Owning workspace (ADR-027): a stored identifier, no cross-module foreign key (ADR-003). Every read is scoped by it. */
+    workspaceId: uuid('workspace_id').notNull(),
     executionId: uuid('execution_id').notNull(),
     workflowId: uuid('workflow_id').notNull(),
     workflowName: text('workflow_name').notNull(),
@@ -53,6 +55,7 @@ export const approvalRequests = pgTable(
   (t) => [
     uniqueIndex('approval_requests_execution_step_uq').on(t.executionId, t.stepId),
     index('approval_requests_status_idx').on(t.status, t.requestedAt),
+    index('approval_requests_workspace_status_idx').on(t.workspaceId, t.status, t.requestedAt),
     // Undelivered human decisions (the redelivery scan). Small: rows leave it once delivered.
     index('approval_requests_signal_pending_idx')
       .on(t.decidedAt)

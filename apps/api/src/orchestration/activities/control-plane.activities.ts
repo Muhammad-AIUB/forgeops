@@ -376,7 +376,9 @@ export class ControlPlaneActivities {
   ): Promise<never> {
     this.logger.warn(`Rejected Worker Runtime result for execution ${input.executionId} step ${input.stepId}: ${err.check}`);
     try {
+      const workspaceId = await this.withPersistenceDeadline(this.executions.getWorkspaceId(input.executionId));
       await this.withPersistenceDeadline(this.audit.recordBounded({
+        workspaceId,
         actor: null,
         action: 'dispatch.invalid_result',
         targetType: 'execution',
@@ -461,6 +463,7 @@ export class ControlPlaneActivities {
       (record.status === 'REJECTED' || (record.status === 'APPROVED' && record.decidedBy !== null && record.decidedBy !== record.requestedBy));
     if (consistent) return record.status as 'APPROVED' | 'REJECTED';
     await this.audit.record({
+      workspaceId: record?.workspaceId ?? (await this.executions.getWorkspaceId(input.executionId)),
       actor: null,
       action: 'approval.signal_unverified',
       targetType: 'approval',

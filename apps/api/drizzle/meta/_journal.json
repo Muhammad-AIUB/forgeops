@@ -43,6 +43,13 @@
       "when": 1796680381586,
       "tag": "0005_user_invitations",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796773325807,
+      "tag": "0006_workspaces",
+      "breakpoints": true
     }
   ]
 }

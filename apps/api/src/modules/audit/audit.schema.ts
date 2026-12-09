@@ -10,6 +10,11 @@ export const auditEvents = pgTable(
   {
     id: uuid('id').primaryKey().defaultRandom(),
     occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
+    /**
+     * Workspace the event belongs to (ADR-027), or NULL for platform events that belong to no workspace (failed sign-in
+     * for an unknown email, a rejected invitation token, operator commands). Owners see only their workspace's events.
+     */
+    workspaceId: uuid('workspace_id'),
     actorId: uuid('actor_id'),
     actorName: text('actor_name'),
     action: text('action').notNull(),
@@ -22,6 +27,7 @@ export const auditEvents = pgTable(
   },
   (t) => [
     index('audit_events_occurred_at_idx').on(t.occurredAt),
+    index('audit_events_workspace_occurred_idx').on(t.workspaceId, t.occurredAt),
     index('audit_events_target_idx').on(t.targetType, t.targetId),
     index('audit_events_actor_idx').on(t.actorId),
     index('audit_events_action_idx').on(t.action),

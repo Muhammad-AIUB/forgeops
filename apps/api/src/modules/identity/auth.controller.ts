@@ -7,10 +7,12 @@ import {
   CSRF_COOKIE,
   loginRequestSchema,
   SESSION_COOKIE,
+  signupRequestSchema,
   updateProfileRequestSchema,
   type ChangePasswordRequest,
   type LoginRequest,
   type MeDto,
+  type SignupRequest,
   type UpdateProfileRequest,
 } from '@forgeops/contracts';
 import { APP_CONFIG, type AppConfig } from '../../common/config/config';
@@ -48,6 +50,23 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ): Promise<MeDto> {
     const { token, me } = await this.auth.login(body, req.headers['user-agent'], typeof req.id === 'string' ? req.id : null);
+    res.cookie(SESSION_COOKIE, token, sessionCookieOptions(this.config.COOKIE_SECURE, this.config.SESSION_ABSOLUTE_HOURS * 3_600_000));
+    return me;
+  }
+
+  /**
+   * Self-service sign-up (ADR-027): a new account with its own new workspace, signed in on success (201). Shares the
+   * login rate-limit buckets (per IP + email, per IP, per email). It never joins an existing workspace.
+   */
+  @Public()
+  @UseGuards(LoginThrottlerGuard)
+  @Post('signup')
+  async signup(
+    @Body(new ZodPipe(signupRequestSchema)) body: SignupRequest,
+    @Req() req: AuthedRequest,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<MeDto> {
+    const { token, me } = await this.auth.signup(body, req.headers['user-agent'], typeof req.id === 'string' ? req.id : null);
     res.cookie(SESSION_COOKIE, token, sessionCookieOptions(this.config.COOKIE_SECURE, this.config.SESSION_ABSOLUTE_HOURS * 3_600_000));
     return me;
   }

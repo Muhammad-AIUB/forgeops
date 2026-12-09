@@ -54,6 +54,8 @@ export interface ApplyApprovalDecisionInput extends ApprovalDecisionSignal {
 
 /** What Approvals needs to create a request for a step (authoritative data owned by Execution). */
 export interface ApprovalStepContext {
+  /** The execution's workspace; the approval request is stored in the same one (ADR-027). */
+  workspaceId: string;
   executionId: string;
   status: ExecutionStatus;
   triggeredBy: string;
@@ -119,7 +121,8 @@ export class ExecutionService {
       if (replay) return replay;
     }
 
-    const version = await this.workflows.resolvePublishedVersion(workflowId, body.workflowVersionId);
+    // Only a workflow of the caller's own workspace can be started (ADR-027).
+    const version = await this.workflows.resolvePublishedVersion(user.workspaceId, workflowId, body.workflowVersionId);
     const executionId = randomUUID();
     const steps: ExecutionSnapshot['steps'] = version.definition.steps.map((step) => {
       const activity = findActivity(step.activityType, step.activityVersion);
@@ -148,6 +151,7 @@ export class ExecutionService {
       await this.db.transaction(async (tx) => {
         await tx.insert(executions).values({
           id: executionId,
+          workspaceId: version.workspaceId,
           workflowId: version.workflowId,
           workflowVersionId: version.versionId,
           versionNumber: version.versionNumber,
@@ -172,6 +176,7 @@ export class ExecutionService {
         );
         await this.audit.record(
           {
+            workspaceId: version.workspaceId,
             actor: ctx.actor,
             action: 'execution.started',
             targetType: 'execution',
@@ -256,6 +261,7 @@ export class ExecutionService {
       await this.store.settleSteps(tx, executionId, { activeTo: 'SKIPPED' });
       await this.audit.record(
         {
+          workspaceId: row.workspaceId,
           actor: null,
           action: 'execution.failed',
           targetType: 'execution',
@@ -273,13 +279,13 @@ export class ExecutionService {
 
   // ---------------------------------------------------------------- queries
 
-  async list(query: ListExecutionsQuery): Promise<Page<ExecutionSummaryDto>> {
-    const conditions: SQL[] = [];
+  async list(workspaceId: string, query: ListExecutionsQuery): Promise<Page<ExecutionSummaryDto>> {
+    const conditions: SQL[] = [eq(executions.workspaceId, workspaceId)];
     if (query.status) conditions.push(eq(executions.status, query.status));
     if (query.workflowId) conditions.push(eq(executions.workflowId, query.workflowId));
     if (query.projectId) conditions.push(eq(executions.projectId, query.projectId));
     if (query.triggeredBy) conditions.push(eq(executions.triggeredBy, query.triggeredBy));
-    const where = conditions.length > 0 ? and(...conditions) : undefined;
+    const where = and(...conditions);
     const direction = query.order === 'asc' ? sql`asc` : sql`desc`;
     const sortColumn = query.sort === 'completedAt' ? executions.completedAt : executions.createdAt;
 
@@ -297,19 +303,20 @@ export class ExecutionService {
   }
 
   /** Most recent executions, optionally only failed ones (Dashboard). */
-  async listRecent(limit: number, onlyFailed = false): Promise<ExecutionSummaryDto[]> {
+  async listRecent(workspaceId: string, limit: number, onlyFailed = false): Promise<ExecutionSummaryDto[]> {
     const rows = await this.db
       .select()
       .from(executions)
-      .where(onlyFailed ? sql`${executions.status} in ('FAILED', 'TIMED_OUT')` : undefined)
+      .where(
+        and(eq(executions.workspaceId, workspaceId), onlyFailed ? sql`${executions.status} in ('FAILED', 'TIMED_OUT')` : undefined),
+      )
       .orderBy(desc(executions.createdAt), desc(executions.id))
       .limit(Math.min(Math.max(limit, 1), 100));
     return this.toSummaries(rows);
   }
 
-  async getDetail(executionId: string): Promise<ExecutionDetailDto> {
-    const row = await this.store.find(executionId);
-    if (!row) throw executionNotFound();
+  async getDetail(workspaceId: string, executionId: string): Promise<ExecutionDetailDto> {
+    const row = await this.findInWorkspace(workspaceId, executionId);
     const steps = await this.db
       .select()
       .from(executionSteps)
@@ -325,14 +332,13 @@ export class ExecutionService {
     };
   }
 
-  async listLogs(executionId: string, query: ListExecutionLogsQuery): Promise<ExecutionLogPage> {
+  async listLogs(workspaceId: string, executionId: string, query: ListExecutionLogsQuery): Promise<ExecutionLogPage> {
     let afterId = 0;
     if (query.afterId !== undefined && query.afterId !== '') {
       if (!/^\d{1,15}$/.test(query.afterId)) throw AppError.badRequest('INVALID_CURSOR', 'afterId must be a log entry id.');
       afterId = Number(query.afterId);
     }
-    const exists = await this.store.find(executionId);
-    if (!exists) throw executionNotFound();
+    await this.findInWorkspace(workspaceId, executionId);
     const rows = await this.db
       .select()
       .from(executionLogs)
@@ -351,15 +357,19 @@ export class ExecutionService {
   }
 
   /** Count of executions per status (Dashboard). Every status is present, zero when absent. */
-  async getStatusCounts(): Promise<Record<ExecutionStatus, number>> {
-    const rows = await this.db.select({ status: executions.status, n: count() }).from(executions).groupBy(executions.status);
+  async getStatusCounts(workspaceId: string): Promise<Record<ExecutionStatus, number>> {
+    const rows = await this.db
+      .select({ status: executions.status, n: count() })
+      .from(executions)
+      .where(eq(executions.workspaceId, workspaceId))
+      .groupBy(executions.status);
     const out = Object.fromEntries(EXECUTION_STATUSES.map((s) => [s, 0])) as Record<ExecutionStatus, number>;
     for (const r of rows) out[r.status] = r.n;
     return out;
   }
 
   /** Executions created per UTC day for the last `days` days, split into completed / failed / other (Dashboard). */
-  async getDailyTrend(days: number): Promise<Array<{ date: string; completed: number; failed: number; other: number }>> {
+  async getDailyTrend(workspaceId: string, days: number): Promise<Array<{ date: string; completed: number; failed: number; other: number }>> {
     const span = Math.min(Math.max(Math.trunc(days), 1), 90);
     const since = new Date();
     since.setUTCHours(0, 0, 0, 0);
@@ -373,7 +383,7 @@ export class ExecutionService {
         total: count(),
       })
       .from(executions)
-      .where(gte(executions.createdAt, since))
+      .where(and(eq(executions.workspaceId, workspaceId), gte(executions.createdAt, since)))
       .groupBy(day);
     const byDate = new Map(rows.map((r) => [r.date, r]));
     const out: Array<{ date: string; completed: number; failed: number; other: number }> = [];
@@ -396,13 +406,15 @@ export class ExecutionService {
   async cancel(executionId: string, user: AuthUser, ctx: RequestContext): Promise<ExecutionDetailDto> {
     const changed = await this.db.transaction(async (tx) => {
       const row = await this.store.lock(tx, executionId);
+      // Another workspace's execution is reported exactly like a missing one (ADR-027); nothing is written.
+      if (row.workspaceId !== user.workspaceId) throw executionNotFound();
       if (row.status === 'CANCELLING') return false;
       if (isTerminalExecutionStatus(row.status)) {
         throw AppError.conflict('EXECUTION_NOT_CANCELLABLE', `A ${row.status} execution cannot be cancelled.`, { status: row.status });
       }
       const now = new Date();
       const requested = { cancelRequestedBy: user.id, cancelRequestedAt: now };
-      const auditBase = { actor: ctx.actor, targetType: 'execution', targetId: executionId, requestId: ctx.requestId };
+      const auditBase = { workspaceId: row.workspaceId, actor: ctx.actor, targetType: 'execution', targetId: executionId, requestId: ctx.requestId };
 
       if (row.status === 'QUEUED' && row.temporalWorkflowId === null) {
         await this.store.transition(tx, row, 'CANCELLED', { ...requested, completedAt: now, currentStepId: null, pendingApprovalId: null });
@@ -420,7 +432,7 @@ export class ExecutionService {
       return true;
     });
     if (changed) await this.store.runCancellationListeners(executionId);
-    return this.getDetail(executionId);
+    return this.getDetail(user.workspaceId, executionId);
   }
 
   // ---------------------------------------------------------------- approvals (public interface for Approvals)
@@ -468,6 +480,7 @@ export class ExecutionService {
     if (!step) throw AppError.notFound('Execution step', 'STEP_NOT_FOUND');
     return {
       executionId: row.id,
+      workspaceId: row.workspaceId,
       status: row.status,
       triggeredBy: row.triggeredBy,
       workflowId: row.workflowId,
@@ -513,6 +526,19 @@ export class ExecutionService {
   }
 
   // ---------------------------------------------------------------- helpers
+
+  /** The execution if it belongs to the workspace; another workspace's execution is 404 like a missing one (ADR-027). */
+  /** Workspace an execution belongs to, or null when it does not exist (Control Plane audit of security events). */
+  async getWorkspaceId(executionId: string): Promise<string | null> {
+    const row = await this.store.find(executionId);
+    return row?.workspaceId ?? null;
+  }
+
+  async findInWorkspace(workspaceId: string, executionId: string): Promise<ExecutionRow> {
+    const row = await this.store.find(executionId);
+    if (!row || row.workspaceId !== workspaceId) throw executionNotFound();
+    return row;
+  }
 
   private async callGateway(call: () => Promise<void>): Promise<void> {
     if (!this.gateway.enabled) throw temporalUnavailable();

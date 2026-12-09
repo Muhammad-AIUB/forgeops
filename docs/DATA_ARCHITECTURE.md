@@ -11,9 +11,12 @@ logical data ownership per business module.
 ## 2. Data Ownership
 
 ### Identity Module
-- users (`users_email_normalized_check`: emails are stored trimmed and lower-cased, ADR-026 §2.1)
+- workspaces (ADR-027: the isolation boundary; every user belongs to exactly one)
+- users (`users_email_normalized_check`: emails are stored trimmed and lower-cased, ADR-026 §2.1; `workspace_id` foreign key)
 - sessions
-- user_invitations (ADR-026 §2: token hash only; status derived from `accepted_at`, `revoked_at` and `expires_at`, never stored; at most one open invitation per email)
+- user_invitations (ADR-026 §2: token hash only; status derived from `accepted_at`, `revoked_at` and `expires_at`, never stored; at most one open invitation per workspace and email, ADR-027)
+
+Workspace scoping (ADR-027): `projects`, `workflows`, `executions`, `approval_requests` and `audit_events` (nullable for platform events) store `workspace_id` as a plain identifier (no cross-module foreign key, ADR-003). Child tables are reached through their parent. Notifications are scoped by recipient.
 
 ### Workflow Module
 - workflows

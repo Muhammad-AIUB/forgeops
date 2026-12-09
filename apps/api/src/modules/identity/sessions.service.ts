@@ -74,6 +74,7 @@ export class SessionsService {
     const idleExpiry = Math.max(now, row.session.lastSeenAt.getTime()) + this.idleMs;
     return {
       id: row.user.id,
+      workspaceId: row.user.workspaceId,
       email: row.user.email,
       displayName: row.user.displayName,
       role: row.user.role,

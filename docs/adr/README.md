@@ -41,7 +41,8 @@ The decisions recorded here (D1–D10, F1–F14) were approved by the project ow
 | [023](023-orchestration-reconciliation.md) | Reconciling executions whose orchestration workflow is gone *(Proposed)* | L4.4 | MVP |
 | [024](024-nodejs-24-runtime.md) | Node.js 24 runtime | Production deployment | MVP |
 | [025](025-dispatch-hardening.md) | Dispatch hardening: restart fence, key rotation, restricted Worker Runtime launch *(Proposed)* | ADR-021 security assessment | MVP |
-| [026](026-invite-based-onboarding.md) | Invite-based onboarding | Owner decisions 1–10 (2026-12-07) | MVP |
+| [026](026-invite-based-onboarding.md) | Invite-based onboarding *(amended by 027)* | Owner decisions 1–10 (2026-12-07) | MVP |
+| [027](027-workspaces-and-self-service-signup.md) | Workspaces and self-service sign-up *(amends 026, 009)* | Owner task 2026-12-09 | MVP |
 
 ## Decision traceability
 

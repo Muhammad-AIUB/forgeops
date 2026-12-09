@@ -2,7 +2,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { CSRF_HEADER, type AuditEventDto, type Page } from '@forgeops/contracts';
 import { AuditService } from '../../src/modules/audit/audit.service';
-import { createUser, login, resetDatabase, startTestApp, type Session, type TestContext } from '../support/test-app';
+import { createUser, login, resetDatabase, startTestApp, TEST_WORKSPACE_ID, type Session, type TestContext } from '../support/test-app';
 
 describe('Feature 11 — audit API', () => {
   let ctx: TestContext;
@@ -25,8 +25,9 @@ describe('Feature 11 — audit API', () => {
   async function seed(rows: Array<{ at: string; action: string; actorId?: string | null; targetType?: string; targetId?: string; severity?: string }>) {
     for (const r of rows) {
       await ctx.pool.query(
-        `insert into audit_events (occurred_at, actor_id, actor_name, action, target_type, target_id, severity) values ($1, $2, 'Seed', $3, $4, $5, $6)`,
-        [r.at, r.actorId ?? null, r.action, r.targetType ?? 'workflow', r.targetId ?? null, r.severity ?? 'info'],
+        `insert into audit_events (occurred_at, actor_id, actor_name, action, target_type, target_id, severity, workspace_id)
+         values ($1, $2, 'Seed', $3, $4, $5, $6, $7)`,
+        [r.at, r.actorId ?? null, r.action, r.targetType ?? 'workflow', r.targetId ?? null, r.severity ?? 'info', TEST_WORKSPACE_ID],
       );
     }
   }
@@ -110,6 +111,7 @@ describe('Feature 11 — audit API', () => {
 
   it('redacts sensitive metadata keys and never returns secrets', async () => {
     await ctx.app.get(AuditService).record({
+      workspaceId: TEST_WORKSPACE_ID,
       actor: { id: ownerId, name: 'Olivia Owner' },
       action: 'test.sensitive',
       targetType: 'test',

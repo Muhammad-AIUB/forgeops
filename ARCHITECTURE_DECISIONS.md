@@ -3,7 +3,7 @@
 This document is a single-file overview of the Architecture Decision Records (ADRs) for ForgeOps. It brings together what was decided, why, what was ruled out and what follows from each decision.
 
 - **Source of truth:** the individual records in [`docs/adr/`](docs/adr/README.md). If this summary and a record disagree, the record wins.
-- **Status:** ADR-001 to ADR-020 and ADR-026 are `Accepted`. ADR-021 to ADR-025 are listed in the [ADR index](docs/adr/README.md) and not yet summarised here.
+- **Status:** ADR-001 to ADR-020 and ADR-026 are `Accepted`; ADR-027 is accepted in direction, with implementation choices awaiting owner review. ADR-021 to ADR-025 are listed in the [ADR index](docs/adr/README.md) and not yet summarised here.
 - **Recorded:** 2026-11-29.
 - **Decision IDs:** D1–D10 and F1–F14 are the original owner-approved decisions that the records document.
 - **Maintenance:** when an ADR is added or changed, update this summary in the same change.
@@ -34,7 +34,8 @@ ForgeOps is at the planning stage. These records describe the intended design, n
 | [018](docs/adr/018-testing-stack.md) | Vitest, Temporal testing utilities, Testcontainers, Playwright | D8 | MVP |
 | [019](docs/adr/019-phased-observability.md) | Observability is introduced in phases | D9 | MVP phase + later phase |
 | [020](docs/adr/020-merge-container-architecture-doc.md) | Merge the container architecture into the deployment architecture | F12 | Documentation |
-| [026](docs/adr/026-invite-based-onboarding.md) | Invite-based onboarding: Owner-issued, single-use invitation links | Owner decisions 1–10 (2026-12-07) | MVP |
+| [026](docs/adr/026-invite-based-onboarding.md) | Invite-based onboarding: Owner-issued, single-use invitation links *(amended by 027)* | Owner decisions 1–10 (2026-12-07) | MVP |
+| [027](docs/adr/027-workspaces-and-self-service-signup.md) | Workspaces as the isolation boundary; self-service sign-up creates a new workspace | Owner task 2026-12-09 | MVP |
 
 ## 2. Modules and Data Boundaries
 
@@ -138,7 +139,19 @@ ForgeOps is at the planning stage. These records describe the intended design, n
   - At most 50 pending invitations, enforced by a transaction-scoped advisory-lock protocol; IP and token rate limits are per API instance.
 - **Ruled out:** public self-registration; self-registration with approval; email delivery (for now); token in the query string; automatic sign-in after acceptance.
 - **Consequences:** two new public endpoints (throttled, CSRF-protected, generic errors); direct member creation stays as a secondary path; terminal invitations may be purged by an operator command after one year.
-- **Implementation:** Phase 1 (schema, migration with preflight, contracts) is implemented; the service, endpoints and UI follow.
+- **Implementation:** Phases 1–4 (schema, service, public endpoints, UI, purge command) are implemented.
+- **Amended by ADR-027:** public sign-up now exists but only creates a new workspace; invitations join the inviting Owner's workspace; the open-invitation index and the pending cap are per workspace.
+
+### ADR-027: Workspaces and self-service sign-up
+
+- **Context:** individuals should sign up on their own; teams join by invitation. Without a workspace model, a self-registered user would see every Owner's data.
+- **Decision:**
+  - New Identity table `workspaces`; every user belongs to exactly one workspace (`users.workspace_id`), and the role applies inside it.
+  - `projects`, `workflows`, `executions`, `approval_requests`, `user_invitations` and `audit_events` (nullable for platform events) store `workspace_id`; every read and write is filtered by the caller's workspace on the server, and another workspace's resource answers `404` like a missing one.
+  - `POST /auth/signup` creates a workspace, its Owner and a session in one transaction; a taken email is `409 EMAIL_TAKEN` and creates nothing; login rate limits and CSRF apply.
+  - Migration `0006_workspaces.sql` moves all existing data into one "Default workspace", so existing users keep exactly what they had.
+- **Ruled out:** sign-up into the shared space; sign-up with approval; many workspaces per user (deferred); PostgreSQL row-level security (deferred).
+- **Consequences:** one more public endpoint; every new workspace-scoped query must take a workspace id. Open owner points: one workspace per email, no email verification, single-Owner workspaces cannot self-approve, per-workspace invitation cap.
 
 ## 5. Security
 

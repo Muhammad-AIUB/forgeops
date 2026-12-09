@@ -5,6 +5,7 @@ import { AuthProvider, RequireAuth } from '../auth/AuthProvider';
 import { RequirePermission } from '../auth/RequirePermission';
 import { AppLayout } from '../components/layout/AppLayout';
 import { LoginPage } from '../pages/auth/LoginPage';
+import { SignupPage } from '../pages/auth/SignupPage';
 import { AcceptInvitationPage } from '../pages/auth/AcceptInvitationPage';
 import { DashboardPage } from '../pages/dashboard/DashboardPage';
 import { ProjectsListPage } from '../pages/projects/ProjectsListPage';
@@ -42,6 +43,8 @@ export const routes: RouteObject[] = [
     ),
     children: [
       { path: '/login', element: <LoginPage /> },
+      // Self-service sign-up (ADR-027): always creates a new, separate workspace. Joining a team is by invitation.
+      { path: '/signup', element: <SignupPage /> },
       {
         element: (
           <RequireAuth>

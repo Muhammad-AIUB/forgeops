@@ -10,6 +10,8 @@ export const workflows = pgTable(
   'workflows',
   {
     id: uuid('id').primaryKey().defaultRandom(),
+    /** Owning workspace (ADR-027): a stored identifier, no cross-module foreign key (ADR-003). Every read is scoped by it. */
+    workspaceId: uuid('workspace_id').notNull(),
     name: text('name').notNull(),
     description: text('description').notNull().default(''),
     projectId: uuid('project_id'),
@@ -19,7 +21,11 @@ export const workflows = pgTable(
     createdBy: uuid('created_by').notNull(),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
   },
-  (t) => [index('workflows_project_idx').on(t.projectId), index('workflows_updated_idx').on(t.updatedAt)],
+  (t) => [
+    index('workflows_project_idx').on(t.projectId),
+    index('workflows_updated_idx').on(t.updatedAt),
+    index('workflows_workspace_updated_idx').on(t.workspaceId, t.updatedAt),
+  ],
 );
 
 /**

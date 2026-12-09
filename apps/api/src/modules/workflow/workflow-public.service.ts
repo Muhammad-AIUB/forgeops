@@ -6,6 +6,7 @@ import { AppError } from '../../common/errors/app-error';
 import { workflows, workflowVersions } from './workflow.schema';
 
 export interface PublishedVersionRef {
+  workspaceId: string;
   workflowId: string;
   workflowName: string;
   projectId: string | null;
@@ -33,9 +34,14 @@ export class WorkflowPublicService {
   /**
    * Resolves the exact published version an execution will be pinned to (ADR-005, API_DESIGN.md §5).
    * Draft, missing or mismatched versions → 400 INVALID_WORKFLOW_VERSION. Archived workflow → 409.
+   * Only a workflow of the caller's workspace resolves; any other is 404 like a missing one (ADR-027).
    */
-  async resolvePublishedVersion(workflowId: string, versionId: string): Promise<PublishedVersionRef> {
-    const [workflow] = await this.db.select().from(workflows).where(eq(workflows.id, workflowId)).limit(1);
+  async resolvePublishedVersion(workspaceId: string, workflowId: string, versionId: string): Promise<PublishedVersionRef> {
+    const [workflow] = await this.db
+      .select()
+      .from(workflows)
+      .where(and(eq(workflows.id, workflowId), eq(workflows.workspaceId, workspaceId)))
+      .limit(1);
     if (!workflow) throw AppError.notFound('Workflow', 'WORKFLOW_NOT_FOUND');
     if (workflow.archived) throw AppError.conflict('WORKFLOW_ARCHIVED', 'Archived workflows cannot be executed.');
 
@@ -48,6 +54,7 @@ export class WorkflowPublicService {
       throw AppError.badRequest('INVALID_WORKFLOW_VERSION', 'The requested workflow version is invalid.');
     }
     return {
+      workspaceId: workflow.workspaceId,
       workflowId: workflow.id,
       workflowName: workflow.name,
       projectId: workflow.projectId,
@@ -68,10 +75,11 @@ export class WorkflowPublicService {
     return new Map(rows.map((r) => [r.id, r]));
   }
 
-  async countWorkflows(): Promise<{ total: number; active: number; archived: number }> {
+  async countWorkflows(workspaceId: string): Promise<{ total: number; active: number; archived: number }> {
     const [row] = await this.db
       .select({ total: count(), archived: sql<number>`count(*) filter (where ${workflows.archived})`.mapWith(Number) })
-      .from(workflows);
+      .from(workflows)
+      .where(eq(workflows.workspaceId, workspaceId));
     const total = row?.total ?? 0;
     const archived = row?.archived ?? 0;
     return { total, active: total - archived, archived };

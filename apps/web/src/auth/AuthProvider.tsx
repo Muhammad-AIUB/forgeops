@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Navigate, useLocation } from 'react-router';
-import type { LoginRequest, MeDto, Permission } from '@forgeops/contracts';
+import type { LoginRequest, MeDto, Permission, SignupRequest } from '@forgeops/contracts';
 import { api, isApiError, resetCsrfToken, setUnauthorizedHandler } from '../lib/api';
 import { keys } from '../api/queries';
 import { Spinner } from '../components/ui/Spinner';
@@ -12,6 +12,8 @@ interface AuthContextValue {
   /** Cosmetic permission check: the server still enforces every route. */
   can: (permission: Permission) => boolean;
   login: (body: LoginRequest) => Promise<MeDto>;
+  /** Self-service sign-up (ADR-027): creates the account and its own workspace, and signs in. */
+  signup: (body: SignupRequest) => Promise<MeDto>;
   logout: () => Promise<void>;
   /** Why the session ended in this tab (null: it never existed). RequireAuth hands it to the sign-in page. */
   endedReason: LoginNotice | null;
@@ -67,6 +69,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [qc],
   );
 
+  const signup = useCallback(
+    async (body: SignupRequest) => {
+      const result = await api.post<MeDto>('/auth/signup', body, { skipAuthRedirect: true });
+      setEndedReason(null);
+      qc.setQueryData(keys.me, result);
+      return result;
+    },
+    [qc],
+  );
+
   const logout = useCallback(async () => {
     try {
       await api.post<void>('/auth/logout', undefined, { skipAuthRedirect: true });
@@ -79,7 +91,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [qc]);
 
-  const value = useMemo<AuthContextValue>(() => ({ me, can, login, logout, endedReason }), [me, can, login, logout, endedReason]);
+  const value = useMemo<AuthContextValue>(() => ({ me, can, login, signup, logout, endedReason }),
+    [me, can, login, signup, logout, endedReason],
+  );
 
   if (meQuery.isPending) {
     return (
@@ -88,7 +102,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       </div>
     );
   }
-  if (meQuery.isError && !location.pathname.startsWith('/login')) {
+  if (meQuery.isError && !location.pathname.startsWith('/login') && !location.pathname.startsWith('/signup')) {
     return (
       <div className="flex h-full items-center justify-center">
         <ErrorState error={meQuery.error} title="Could not reach ForgeOps" onRetry={() => void meQuery.refetch()} retrying={meQuery.isFetching} />

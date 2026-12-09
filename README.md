@@ -63,7 +63,7 @@ The first release is deliberately small. It is defined by the accepted [Architec
 - Durable execution through a generic Temporal workflow interpreter, with retries, timeouts, and failure recovery.
 - Human approval for sensitive steps, with **Owner** and **Operator** roles and no self-approval.
 - Audit records for privileged actions, approvals, rejections, and approval timeouts.
-- Local email and password login with server-side sessions.
+- Local email and password login with server-side sessions. Individuals sign up and get their own private workspace; teams join an Owner's workspace by invitation. Data is isolated per workspace ([ADR-027](docs/adr/027-workspaces-and-self-service-signup.md)).
 - Structured logs, health checks, and a private Temporal UI for diagnosis.
 - Deployment model: **under review** (see [Deployment model](#deployment-model-under-review)).
 

@@ -20,9 +20,12 @@ API base path:
 
 ## 3. Identity APIs
 
+- POST /api/v1/auth/signup — `{ email, displayName, password, workspaceName? }` → `201 MeDto` and the session cookie (ADR-027). Creates a new workspace with the caller as its Owner; it never joins an existing workspace. `409 EMAIL_TAKEN` creates nothing. Same rate limits and CSRF check as login.
 - POST /api/v1/auth/login
 - POST /api/v1/auth/logout
-- GET /api/v1/auth/me
+- GET /api/v1/auth/me — `MeDto` includes `workspace: { id, name }`
+
+Every other endpoint below works inside the caller's workspace, taken from the session. A resource of another workspace answers `404` like a missing one (ADR-027).
 
 ### Invitations (ADR-026)
 

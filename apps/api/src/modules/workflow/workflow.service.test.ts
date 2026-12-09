@@ -7,6 +7,7 @@ import type { WorkflowRow, WorkflowVersionRow } from './workflow.schema';
 const now = new Date('2026-11-30T10:00:00.000Z');
 const wf: WorkflowRow = {
   id: 'w1',
+  workspaceId: 'ws1',
   name: 'W',
   description: '',
   projectId: 'p1',

@@ -12,7 +12,7 @@ import {
   type StartExecutionResponse,
 } from '@forgeops/contracts';
 import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
-import { CurrentUser, ReqContext, RequirePermissions } from '../../common/auth/decorators';
+import { CurrentUser, ReqContext, RequirePermissions, WorkspaceId } from '../../common/auth/decorators';
 import { UuidParamPipe, ZodPipe } from '../../common/validation/zod.pipe';
 import { ExecutionReconciliationService } from './execution-reconciliation.service';
 import { ExecutionService, type ExecutionLogPage, type ListExecutionLogsQuery, type ListExecutionsQuery } from './execution.service';
@@ -43,23 +43,24 @@ export class ExecutionController {
 
   @Get('executions')
   @RequirePermissions('execution:read')
-  list(@Query(new ZodPipe(listExecutionsQuerySchema)) query: ListExecutionsQuery): Promise<Page<ExecutionSummaryDto>> {
-    return this.executions.list(query);
+  list(@WorkspaceId() workspaceId: string, @Query(new ZodPipe(listExecutionsQuerySchema)) query: ListExecutionsQuery): Promise<Page<ExecutionSummaryDto>> {
+    return this.executions.list(workspaceId, query);
   }
 
   @Get('executions/:id')
   @RequirePermissions('execution:read')
-  get(@Param('id', new UuidParamPipe('Execution')) id: string): Promise<ExecutionDetailDto> {
-    return this.executions.getDetail(id);
+  get(@WorkspaceId() workspaceId: string, @Param('id', new UuidParamPipe('Execution')) id: string): Promise<ExecutionDetailDto> {
+    return this.executions.getDetail(workspaceId, id);
   }
 
   @Get('executions/:id/logs')
   @RequirePermissions('execution:read')
   logs(
+    @WorkspaceId() workspaceId: string,
     @Param('id', new UuidParamPipe('Execution')) id: string,
     @Query(new ZodPipe(listExecutionLogsQuerySchema)) query: ListExecutionLogsQuery,
   ): Promise<ExecutionLogPage> {
-    return this.executions.listLogs(id, query);
+    return this.executions.listLogs(workspaceId, id, query);
   }
 
   @Post('executions/:id/cancel')
@@ -82,10 +83,13 @@ export class ExecutionController {
   @Post('executions/:id/reconcile')
   @HttpCode(200)
   @RequirePermissions('execution:reconcile')
-  reconcile(
+  async reconcile(
+    @WorkspaceId() workspaceId: string,
     @Param('id', new UuidParamPipe('Execution')) id: string,
     @ReqContext() ctx: RequestContext,
   ): Promise<ExecutionReconciliationDto> {
+    // Only an execution of the caller's workspace can be reconciled; any other is 404 like a missing one (ADR-027).
+    await this.executions.findInWorkspace(workspaceId, id);
     return this.reconciliation.reconcileExecution(id, { source: 'operator', actor: ctx.actor, requestId: ctx.requestId });
   }
 }

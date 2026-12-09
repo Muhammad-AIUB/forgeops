@@ -28,5 +28,13 @@ export const ReqContext = createParamDecorator((_: unknown, ctx: ExecutionContex
   return {
     actor: req.user ? { id: req.user.id, name: req.user.displayName } : null,
     requestId: typeof req.id === 'string' ? req.id : null,
+    workspaceId: req.user?.workspaceId ?? null,
   };
+});
+
+/** The authenticated caller's workspace id (ADR-027). Only on routes behind the SessionGuard. */
+export const WorkspaceId = createParamDecorator((_: unknown, ctx: ExecutionContext): string => {
+  const req = ctx.switchToHttp().getRequest<AuthedRequest>();
+  if (!req.user?.workspaceId) throw AppError.unauthorized();
+  return req.user.workspaceId;
 });

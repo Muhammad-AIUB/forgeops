@@ -8,8 +8,11 @@
 - Sessions must be managed securely.
 - Session cookies must use HttpOnly, Secure and appropriate SameSite settings.
 - Login endpoints must have rate limiting.
+- Accounts are created by self-service sign-up (a new workspace with its own Owner), by an Owner directly, or by accepting an invitation (ADR-026, ADR-027). Sign-up uses the login rate limits and never joins an existing workspace.
 
 ## 2. Authorization
+
+Every user belongs to exactly one workspace, and roles apply inside it (ADR-027). The server filters every workspace-scoped read and write by the session's workspace; a resource of another workspace answers `404` like a missing one.
 
 ForgeOps uses Role-Based Access Control (RBAC).
 

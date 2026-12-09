@@ -55,7 +55,7 @@ Start PostgreSQL (data is kept in the `forgeops-dev-pgdata` volume):
 docker run -d --name forgeops-dev-postgres -e POSTGRES_USER=forgeops -e POSTGRES_PASSWORD=<local password> -e POSTGRES_DB=forgeops -p 127.0.0.1:5432:5432 -v forgeops-dev-pgdata:/var/lib/postgresql/data postgres:16-alpine
 ```
 
-Build, migrate and create the first Owner (the seed does nothing if any user exists):
+Build, migrate and create the first Owner (the seed does nothing if any user exists). The seed is optional: you can also create an account at `/signup`, which gives you a new workspace (ADR-027):
 
 ```powershell
 npm run build

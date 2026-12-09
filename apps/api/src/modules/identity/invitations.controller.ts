@@ -8,7 +8,7 @@ import {
   type ListInvitationsQuery,
   type Page,
 } from '@forgeops/contracts';
-import { CurrentUser, ReqContext, RequirePermissions } from '../../common/auth/decorators';
+import { CurrentUser, ReqContext, RequirePermissions, WorkspaceId } from '../../common/auth/decorators';
 import type { AuthUser, RequestContext } from '../../common/auth/auth-user';
 import { UuidParamPipe, ZodPipe } from '../../common/validation/zod.pipe';
 import { InvitationsService } from './invitations.service';
@@ -33,8 +33,8 @@ export class InvitationsController {
   }
 
   @Get()
-  list(@Query(new ZodPipe(listInvitationsQuerySchema)) query: ListInvitationsQuery): Promise<Page<InvitationDto>> {
-    return this.invitations.list(query);
+  list(@WorkspaceId() workspaceId: string, @Query(new ZodPipe(listInvitationsQuerySchema)) query: ListInvitationsQuery): Promise<Page<InvitationDto>> {
+    return this.invitations.list(workspaceId, query);
   }
 
   @Post(':id/revoke')

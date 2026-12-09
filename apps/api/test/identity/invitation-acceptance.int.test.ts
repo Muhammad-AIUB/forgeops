@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, i
 import { CSRF_HEADER, SESSION_COOKIE, type CreateInvitationResponse, type InvitationDto, type Page } from '@forgeops/contracts';
 import { AuditService, type AuditRecordInput } from '../../src/modules/audit/audit.service';
 import { PasswordService } from '../../src/modules/identity/password.service';
-import { anonymous, createUser, login, resetDatabase, startTestApp, type Session, type TestContext } from '../support/test-app';
+import { anonymous, createUser, login, resetDatabase, startTestApp, TEST_WORKSPACE_ID, type Session, type TestContext } from '../support/test-app';
 
 const HOUR = 3_600_000;
 const NEW_PASSWORD = 'invited-user-long-password';
@@ -66,8 +66,8 @@ describe('ADR-026 — public invitation preview and acceptance', () => {
     const revoked = state === 'revoked' ? 'owner_revoked' : state === 'superseded' ? 'superseded' : null;
     const { rows } = await ctx.pool.query<{ id: string }>(
       `insert into user_invitations (email, role, token_hash, invited_by_user_id, created_at, expires_at,
-         accepted_at, accepted_user_id, revoked_at, revoked_by_user_id, revoked_reason)
-       values ($1, 'OPERATOR', $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
+         accepted_at, accepted_user_id, revoked_at, revoked_by_user_id, revoked_reason, workspace_id)
+       values ($1, 'OPERATOR', $2, $3, $4, $5, $6, $7, $8, $9, $10, (select workspace_id from users where id = $3)) returning id`,
       [
         email,
         sha256(token),
@@ -424,7 +424,7 @@ describe('ADR-026 — public invitation preview and acceptance', () => {
         // A direct creation of the same email, not yet committed: the acceptance's in-transaction check cannot see it,
         // so its insert waits on the unique index and then fails with a unique violation when this commits.
         await direct.query('begin');
-        await direct.query(`insert into users (email, display_name, password_hash, role) values ('race@example.test', 'Direct', 'x', 'OPERATOR')`);
+        await direct.query(`insert into users (email, display_name, password_hash, role, workspace_id) values ('race@example.test', 'Direct', 'x', 'OPERATOR', $1)`, [TEST_WORKSPACE_ID]);
         const pending = acceptToken(created.token).then((r) => r);
         expect(await waitForLockWaiters(direct, 1)).toBe(1);
         await direct.query('commit');

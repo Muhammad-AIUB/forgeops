@@ -21,7 +21,7 @@ import {
   type WorkflowSummaryDto,
   type WorkflowVersionDto,
 } from '@forgeops/contracts';
-import type { ActorRef, RequestContext } from '../../common/auth/auth-user';
+import { workspaceOf, type ActorRef, type RequestContext } from '../../common/auth/auth-user';
 import { DRIZZLE, type Database, type DbOrTx } from '../../common/database/database.module';
 import { AppError } from '../../common/errors/app-error';
 import { offsetOf, toPage } from '../../common/http/pagination';
@@ -124,12 +124,12 @@ export class WorkflowService {
 
   // ---------- Queries ----------
 
-  async list(query: ListWorkflowsQuery): Promise<Page<WorkflowSummaryDto>> {
-    const filters: SQL[] = [];
+  async list(workspaceId: string, query: ListWorkflowsQuery): Promise<Page<WorkflowSummaryDto>> {
+    const filters: SQL[] = [eq(workflows.workspaceId, workspaceId)];
     if (query.archived !== 'all') filters.push(eq(workflows.archived, query.archived === 'true'));
     if (query.projectId) filters.push(eq(workflows.projectId, query.projectId));
     if (query.q) filters.push(ilike(workflows.name, `%${escapeLike(query.q)}%`));
-    const where = filters.length ? and(...filters) : undefined;
+    const where = and(...filters);
     const direction = query.order === 'asc' ? asc : desc;
     const sortColumn =
       query.sort === 'name' ? sql`lower(${workflows.name})` : query.sort === 'createdAt' ? workflows.createdAt : workflows.updatedAt;
@@ -147,12 +147,12 @@ export class WorkflowService {
     return toPage(await this.summaries(rows), totals[0]?.value ?? 0, query.page, query.pageSize);
   }
 
-  async get(id: string): Promise<WorkflowDetailDto> {
-    return this.detail(this.db, await this.findOrThrow(this.db, id));
+  async get(workspaceId: string, id: string): Promise<WorkflowDetailDto> {
+    return this.detail(this.db, await this.findOrThrow(this.db, workspaceId, id));
   }
 
-  async listVersions(workflowId: string, query: PaginationQuery): Promise<Page<WorkflowVersionDto>> {
-    await this.findOrThrow(this.db, workflowId);
+  async listVersions(workspaceId: string, workflowId: string, query: PaginationQuery): Promise<Page<WorkflowVersionDto>> {
+    await this.findOrThrow(this.db, workspaceId, workflowId);
     const where = eq(workflowVersions.workflowId, workflowId);
     const [rows, totals] = await Promise.all([
       this.db
@@ -168,8 +168,8 @@ export class WorkflowService {
     return toPage(rows.map(toVersionDto), totals[0]?.value ?? 0, query.page, query.pageSize);
   }
 
-  async getVersion(workflowId: string, versionId: string): Promise<WorkflowVersionDto> {
-    await this.findOrThrow(this.db, workflowId);
+  async getVersion(workspaceId: string, workflowId: string, versionId: string): Promise<WorkflowVersionDto> {
+    await this.findOrThrow(this.db, workspaceId, workflowId);
     const [row] = await this.db
       .select()
       .from(workflowVersions)
@@ -183,15 +183,17 @@ export class WorkflowService {
 
   async create(input: CreateWorkflowInput, ctx: RequestContext): Promise<WorkflowDetailDto> {
     const actor = requireActor(ctx);
-    if (input.projectId) await this.projects.assertAssignable(input.projectId);
+    const workspaceId = workspaceOf(ctx);
+    if (input.projectId) await this.projects.assertAssignable(workspaceId, input.projectId);
     return this.db.transaction(async (tx) => {
       const [row] = await tx
         .insert(workflows)
-        .values({ name: input.name, description: input.description, projectId: input.projectId, createdBy: actor.id })
+        .values({ workspaceId, name: input.name, description: input.description, projectId: input.projectId, createdBy: actor.id })
         .returning();
       await tx.insert(workflowVersions).values({ workflowId: row!.id, status: 'DRAFT', definition: EMPTY_DEFINITION, createdBy: actor.id });
       await this.audit.record(
         {
+          workspaceId,
           actor,
           action: 'workflow.created',
           targetType: 'workflow',
@@ -207,13 +209,14 @@ export class WorkflowService {
 
   async update(id: string, input: UpdateWorkflowRequest, ctx: RequestContext): Promise<WorkflowDetailDto> {
     const actor = requireActor(ctx);
+    const workspaceId = workspaceOf(ctx);
     return this.db.transaction(async (tx) => {
-      const current = await this.lockEditable(tx, id);
+      const current = await this.lockEditable(tx, workspaceId, id);
       const changes: Partial<typeof workflows.$inferInsert> = {};
       if (input.name !== undefined && input.name !== current.name) changes.name = input.name;
       if (input.description !== undefined && input.description !== current.description) changes.description = input.description;
       if (input.projectId !== undefined && input.projectId !== current.projectId) {
-        if (input.projectId !== null) await this.projects.assertAssignable(input.projectId);
+        if (input.projectId !== null) await this.projects.assertAssignable(workspaceId, input.projectId);
         changes.projectId = input.projectId;
       }
       const fields = Object.keys(changes);
@@ -224,7 +227,7 @@ export class WorkflowService {
         .where(eq(workflows.id, id))
         .returning();
       await this.audit.record(
-        { actor, action: 'workflow.updated', targetType: 'workflow', targetId: id, requestId: ctx.requestId, metadata: { fields } },
+        { workspaceId, actor, action: 'workflow.updated', targetType: 'workflow', targetId: id, requestId: ctx.requestId, metadata: { fields } },
         tx,
       );
       return this.detail(tx, row!);
@@ -234,8 +237,9 @@ export class WorkflowService {
   /** Archives a workflow. Published versions and executions stay intact. Idempotent. */
   async archive(id: string, ctx: RequestContext): Promise<WorkflowDetailDto> {
     const actor = requireActor(ctx);
+    const workspaceId = workspaceOf(ctx);
     return this.db.transaction(async (tx) => {
-      const current = await this.lock(tx, id);
+      const current = await this.lock(tx, workspaceId, id);
       if (current.archived) return this.detail(tx, current);
       const now = new Date();
       const [row] = await tx
@@ -244,7 +248,7 @@ export class WorkflowService {
         .where(eq(workflows.id, id))
         .returning();
       await this.audit.record(
-        { actor, action: 'workflow.archived', targetType: 'workflow', targetId: id, requestId: ctx.requestId, metadata: { name: current.name } },
+        { workspaceId, actor, action: 'workflow.archived', targetType: 'workflow', targetId: id, requestId: ctx.requestId, metadata: { name: current.name } },
         tx,
       );
       return this.detail(tx, row!);
@@ -257,10 +261,11 @@ export class WorkflowService {
    */
   async duplicate(sourceId: string, name: string, ctx: RequestContext): Promise<WorkflowDetailDto> {
     const actor = requireActor(ctx);
-    const source = await this.findOrThrow(this.db, sourceId);
+    const workspaceId = workspaceOf(ctx);
+    const source = await this.findOrThrow(this.db, workspaceId, sourceId);
     let projectId = source.projectId;
     if (projectId) {
-      const ref = (await this.projects.getProjectRefs([projectId])).get(projectId);
+      const ref = (await this.projects.getProjectRefs(workspaceId, [projectId])).get(projectId);
       if (!ref || ref.archived) projectId = null;
     }
     return this.db.transaction(async (tx) => {
@@ -269,11 +274,12 @@ export class WorkflowService {
       const definition = (draft ?? published)?.definition ?? EMPTY_DEFINITION;
       const [row] = await tx
         .insert(workflows)
-        .values({ name, description: source.description, projectId, createdBy: actor.id })
+        .values({ workspaceId, name, description: source.description, projectId, createdBy: actor.id })
         .returning();
       await tx.insert(workflowVersions).values({ workflowId: row!.id, status: 'DRAFT', definition, createdBy: actor.id });
       await this.audit.record(
         {
+          workspaceId,
           actor,
           action: 'workflow.duplicated',
           targetType: 'workflow',
@@ -308,8 +314,9 @@ export class WorkflowService {
     if (definitionSize(definition) > DEFINITION_LIMITS.maxDefinitionBytes) {
       throw AppError.badRequest('DEFINITION_TOO_LARGE', `Definition exceeds ${DEFINITION_LIMITS.maxDefinitionBytes} bytes.`);
     }
+    const workspaceId = workspaceOf(ctx);
     return this.db.transaction(async (tx) => {
-      await this.lockEditable(tx, id);
+      await this.lockEditable(tx, workspaceId, id);
       const now = new Date();
       let row: WorkflowVersionRow | undefined;
       if (input.draftId === null || input.expectedRevision === null) {
@@ -338,6 +345,7 @@ export class WorkflowService {
       await tx.update(workflows).set({ updatedAt: now }).where(eq(workflows.id, id));
       await this.audit.record(
         {
+          workspaceId,
           actor,
           action: 'workflow.draft_saved',
           targetType: 'workflow',
@@ -358,8 +366,9 @@ export class WorkflowService {
    */
   async discardDraft(id: string, expected: DiscardDraftQuery, ctx: RequestContext): Promise<void> {
     const actor = requireActor(ctx);
+    const workspaceId = workspaceOf(ctx);
     await this.db.transaction(async (tx) => {
-      await this.lockEditable(tx, id);
+      await this.lockEditable(tx, workspaceId, id);
       const draft = await this.findDraft(tx, id);
       if (!draft) throw AppError.conflict('NO_DRAFT', 'This workflow has no draft.');
       const deleted = await tx
@@ -377,6 +386,7 @@ export class WorkflowService {
       await tx.update(workflows).set({ updatedAt: new Date() }).where(eq(workflows.id, id));
       await this.audit.record(
         {
+          workspaceId,
           actor,
           action: 'workflow.draft_discarded',
           targetType: 'workflow',
@@ -393,8 +403,8 @@ export class WorkflowService {
    * Full publish-time validation (authoritative). Validates `candidate` when given (unsaved builder
    * content), otherwise the stored draft.
    */
-  async validateDraft(id: string, candidate: unknown): Promise<DefinitionValidationDto> {
-    await this.findOrThrow(this.db, id);
+  async validateDraft(workspaceId: string, id: string, candidate: unknown): Promise<DefinitionValidationDto> {
+    await this.findOrThrow(this.db, workspaceId, id);
     if (candidate !== undefined) return validateWorkflowDefinition(candidate);
     const draft = await this.findDraft(this.db, id);
     if (!draft) throw AppError.conflict('NO_DRAFT', 'This workflow has no draft.');
@@ -409,8 +419,9 @@ export class WorkflowService {
    */
   async publish(id: string, input: PublishVersionRequest, ctx: RequestContext): Promise<WorkflowVersionDto> {
     const actor = requireActor(ctx);
+    const workspaceId = workspaceOf(ctx);
     return this.db.transaction(async (tx) => {
-      await this.lockEditable(tx, id);
+      await this.lockEditable(tx, workspaceId, id);
       const draft = await this.findDraft(tx, id);
       if (!draft || draft.id !== input.draftId || draft.revision !== input.expectedRevision) {
         throw draftRevisionConflict(input, draft);
@@ -448,6 +459,7 @@ export class WorkflowService {
       await tx.update(workflows).set({ updatedAt: now }).where(eq(workflows.id, id));
       await this.audit.record(
         {
+          workspaceId,
           actor,
           action: 'workflow.published',
           targetType: 'workflow',
@@ -482,7 +494,8 @@ export class WorkflowService {
         .from(workflowVersions)
         .where(and(inArray(workflowVersions.workflowId, ids), eq(workflowVersions.status, 'PUBLISHED')))
         .orderBy(workflowVersions.workflowId, desc(workflowVersions.versionNumber)),
-      this.projects.getProjectRefs(rows.map((r) => r.projectId)),
+      // Rows of one page all come from one workspace (list is scoped); refs are looked up in that workspace only.
+      this.projects.getProjectRefs(rows[0]!.workspaceId, rows.map((r) => r.projectId)),
     ]);
     const draftBy = new Map(drafts.map((d) => [d.workflowId, d]));
     const publishedBy = new Map(published.map((p) => [p.workflowId, p]));
@@ -495,7 +508,7 @@ export class WorkflowService {
     const [draft, published, projectRefs] = await Promise.all([
       this.findDraft(db, row.id),
       this.findLatestPublished(db, row.id),
-      this.projects.getProjectRefs([row.projectId]),
+      this.projects.getProjectRefs(row.workspaceId, [row.projectId]),
     ]);
     const info = (v: WorkflowVersionRow | undefined): VersionInfo | undefined =>
       v ? { id: v.id, versionNumber: v.versionNumber, stepCount: v.definition.steps?.length ?? 0 } : undefined;
@@ -525,21 +538,31 @@ export class WorkflowService {
     return row;
   }
 
-  private async findOrThrow(db: DbOrTx, id: string): Promise<WorkflowRow> {
-    const [row] = await db.select().from(workflows).where(eq(workflows.id, id)).limit(1);
+  /** Another workspace's workflow is reported exactly like a missing one (ADR-027). */
+  private async findOrThrow(db: DbOrTx, workspaceId: string, id: string): Promise<WorkflowRow> {
+    const [row] = await db
+      .select()
+      .from(workflows)
+      .where(and(eq(workflows.id, id), eq(workflows.workspaceId, workspaceId)))
+      .limit(1);
     if (!row) throw AppError.notFound('Workflow', 'WORKFLOW_NOT_FOUND');
     return row;
   }
 
   /** Row lock that serialises every change to one workflow (drafts, publish, archive). */
-  private async lock(tx: DbOrTx, id: string): Promise<WorkflowRow> {
-    const [row] = await tx.select().from(workflows).where(eq(workflows.id, id)).limit(1).for('update');
+  private async lock(tx: DbOrTx, workspaceId: string, id: string): Promise<WorkflowRow> {
+    const [row] = await tx
+      .select()
+      .from(workflows)
+      .where(and(eq(workflows.id, id), eq(workflows.workspaceId, workspaceId)))
+      .limit(1)
+      .for('update');
     if (!row) throw AppError.notFound('Workflow', 'WORKFLOW_NOT_FOUND');
     return row;
   }
 
-  private async lockEditable(tx: DbOrTx, id: string): Promise<WorkflowRow> {
-    const row = await this.lock(tx, id);
+  private async lockEditable(tx: DbOrTx, workspaceId: string, id: string): Promise<WorkflowRow> {
+    const row = await this.lock(tx, workspaceId, id);
     if (row.archived) throw AppError.conflict('WORKFLOW_ARCHIVED', 'Archived workflows cannot be changed.');
     return row;
   }

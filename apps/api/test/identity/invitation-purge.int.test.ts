@@ -60,8 +60,8 @@ describe('ADR-026 invitation purge', () => {
     const ts = (v: number | undefined) => (v === undefined ? null : new Date(v));
     const { rows } = await pool.query<{ id: string }>(
       `insert into user_invitations (email, role, token_hash, invited_by_user_id, created_at, expires_at,
-         accepted_at, accepted_user_id, revoked_at, revoked_by_user_id, revoked_reason)
-       values ($1, 'OPERATOR', $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
+         accepted_at, accepted_user_id, revoked_at, revoked_by_user_id, revoked_reason, workspace_id)
+       values ($1, 'OPERATOR', $2, $3, $4, $5, $6, $7, $8, $9, $10, (select workspace_id from users where id = $3)) returning id`,
       [
         f.email ?? `invitee-${seq}@example.test`,
         `secret-hash-${seq}-${Date.now()}`,
@@ -116,7 +116,7 @@ describe('ADR-026 invitation purge', () => {
 
   it('dry run reports the eligible count and changes nothing', async () => {
     const { eligible } = await seedMixed();
-    await audit.record({ actor: null, action: 'test.preexisting', targetType: 'test' });
+    await audit.record({ workspaceId: null, actor: null, action: 'test.preexisting', targetType: 'test' });
     const idsBefore = await invitationIds();
     const auditBefore = await auditRows();
 
@@ -131,7 +131,7 @@ describe('ADR-026 invitation purge', () => {
 
   it('--apply deletes only eligible terminal rows and records one audit event in the same transaction', async () => {
     const { eligible, kept } = await seedMixed();
-    await audit.record({ actor: null, action: 'test.preexisting', targetType: 'test' });
+    await audit.record({ workspaceId: null, actor: null, action: 'test.preexisting', targetType: 'test' });
     const auditBefore = await auditRows();
 
     const result = await purgeInvitations(db, audit, { apply: true });

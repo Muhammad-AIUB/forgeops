@@ -260,6 +260,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
       const [created] = await tx
         .insert(approvalRequests)
         .values({
+          workspaceId: context.workspaceId,
           executionId: context.executionId,
           workflowId: context.workflowId,
           workflowName: context.workflowName,
@@ -285,6 +286,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
 
       await this.audit.record(
         {
+          workspaceId: created.workspaceId,
           actor: null,
           action: 'approval.requested',
           targetType: 'approval',
@@ -293,7 +295,8 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         },
         tx,
       );
-      const owners = await this.directory.listActiveUserIdsByRole('OWNER');
+      // Only Owners of the execution's own workspace are asked to decide (ADR-027).
+      const owners = await this.directory.listActiveUserIdsByRole(created.workspaceId, 'OWNER');
       await this.notifications.publish(
         {
           recipientIds: owners.filter((id) => id !== created.requestedBy),
@@ -333,6 +336,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
       }
       await this.audit.record(
         {
+          workspaceId: row.workspaceId,
           actor: null,
           action: 'approval.expired',
           targetType: 'approval',
@@ -354,10 +358,11 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         .update(approvalRequests)
         .set({ status: 'CANCELLED', decidedAt: new Date(), reason: 'The execution was cancelled.' })
         .where(and(eq(approvalRequests.executionId, executionId), eq(approvalRequests.status, 'PENDING')))
-        .returning({ id: approvalRequests.id, stepId: approvalRequests.stepId });
+        .returning({ id: approvalRequests.id, stepId: approvalRequests.stepId, workspaceId: approvalRequests.workspaceId });
       for (const row of rows) {
         await this.audit.record(
           {
+            workspaceId: row.workspaceId,
             actor: null,
             action: 'approval.cancelled',
             targetType: 'approval',
@@ -389,10 +394,11 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         .update(approvalRequests)
         .set({ status: 'CANCELLED', decidedAt: new Date(), reason })
         .where(and(eq(approvalRequests.executionId, executionId), eq(approvalRequests.status, 'PENDING')))
-        .returning({ id: approvalRequests.id, stepId: approvalRequests.stepId });
+        .returning({ id: approvalRequests.id, stepId: approvalRequests.stepId, workspaceId: approvalRequests.workspaceId });
       for (const row of rows) {
         await this.audit.record(
           {
+            workspaceId: row.workspaceId,
             actor: null,
             action: 'approval.cancelled',
             targetType: 'approval',
@@ -447,6 +453,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
    * signal alone (forged, or delivered before the decision committed) can never release a step.
    */
   async getRecordedDecision(approvalId: string): Promise<{
+    workspaceId: string;
     executionId: string;
     stepId: string;
     status: ApprovalStatus;
@@ -455,6 +462,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
   } | null> {
     const [row] = await this.db
       .select({
+        workspaceId: approvalRequests.workspaceId,
         executionId: approvalRequests.executionId,
         stepId: approvalRequests.stepId,
         status: approvalRequests.status,
@@ -468,11 +476,11 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
   }
 
   /** Number of approvals still awaiting a decision (Dashboard). */
-  async countPending(): Promise<number> {
+  async countPending(workspaceId: string): Promise<number> {
     const [row] = await this.db
       .select({ n: count() })
       .from(approvalRequests)
-      .where(and(eq(approvalRequests.status, 'PENDING'), gt(approvalRequests.expiresAt, new Date())));
+      .where(and(eq(approvalRequests.workspaceId, workspaceId), eq(approvalRequests.status, 'PENDING'), gt(approvalRequests.expiresAt, new Date())));
     return row?.n ?? 0;
   }
 
@@ -480,7 +488,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
 
   async list(query: ListApprovalsQuery, user: AuthUser): Promise<Page<ApprovalDto>> {
     const now = new Date();
-    const conditions: SQL[] = [];
+    const conditions: SQL[] = [eq(approvalRequests.workspaceId, user.workspaceId)];
     if (query.status === 'PENDING') {
       conditions.push(and(eq(approvalRequests.status, 'PENDING'), gt(approvalRequests.expiresAt, now))!);
     } else if (query.status === 'EXPIRED') {
@@ -491,7 +499,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
       conditions.push(eq(approvalRequests.status, query.status));
     }
     if (query.executionId) conditions.push(eq(approvalRequests.executionId, query.executionId));
-    const where = conditions.length > 0 ? and(...conditions) : undefined;
+    const where = and(...conditions);
     const pendingFirst = sql`case when ${approvalRequests.status} = 'PENDING' and ${approvalRequests.expiresAt} > ${now} then 0 else 1 end`;
 
     const [rows, totals] = await Promise.all([
@@ -507,8 +515,13 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
     return toPage(await this.toDtos(rows, user), totals[0]?.total ?? 0, query.page, query.pageSize);
   }
 
+  /** Another workspace's approval is reported exactly like a missing one (ADR-027). */
   async get(approvalId: string, user: AuthUser): Promise<ApprovalDto> {
-    const [row] = await this.db.select().from(approvalRequests).where(eq(approvalRequests.id, approvalId)).limit(1);
+    const [row] = await this.db
+      .select()
+      .from(approvalRequests)
+      .where(and(eq(approvalRequests.id, approvalId), eq(approvalRequests.workspaceId, user.workspaceId)))
+      .limit(1);
     if (!row) throw approvalNotFound();
     return (await this.toDtos([row], user))[0]!;
   }
@@ -531,7 +544,12 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
     let committed: { signal: DecisionSignal; workflowId: string; decidedAt: Date };
     try {
       committed = await this.db.transaction(async (tx) => {
-        const [row] = await tx.select().from(approvalRequests).where(eq(approvalRequests.id, approvalId)).for('update');
+        // Another workspace's approval is not found (ADR-027): an Owner decides only their own workspace's requests.
+        const [row] = await tx
+          .select()
+          .from(approvalRequests)
+          .where(and(eq(approvalRequests.id, approvalId), eq(approvalRequests.workspaceId, user.workspaceId)))
+          .for('update');
         if (!row) throw approvalNotFound();
         if (row.requestedBy === user.id) {
           throw AppError.forbidden('You started this execution; another Owner must decide this approval.', 'SELF_APPROVAL_FORBIDDEN');
@@ -558,6 +576,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         const approved = decision.decision === 'APPROVED';
         await this.audit.record(
           {
+            workspaceId: row.workspaceId,
             actor: ctx.actor,
             action: approved ? 'approval.approved' : 'approval.rejected',
             targetType: 'approval',
@@ -597,6 +616,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
     } catch (err) {
       if (err instanceof AppError && err.code === 'SELF_APPROVAL_FORBIDDEN') {
         await this.audit.record({
+          workspaceId: user.workspaceId,
           actor: ctx.actor,
           action: decision.decision === 'APPROVED' ? 'approval.approved' : 'approval.rejected',
           targetType: 'approval',
@@ -694,7 +714,11 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
    * Aggregate state of undelivered decision signals: counts per attention reason and the oldest age.
    * Derived from the outbox columns in one query on the partial index of undelivered decisions.
    */
-  async getSignalDeliverySummary(now = new Date()): Promise<SignalDeliverySummaryDto> {
+  /**
+   * Without `workspaceId` this is the platform-wide summary used by system health (counts only, no workspace data);
+   * with it, only that workspace's decisions are counted (ADR-027).
+   */
+  async getSignalDeliverySummary(now = new Date(), workspaceId?: string): Promise<SignalDeliverySummaryDto> {
     const { stuckAfterMs, attentionAttempts } = this.attentionPolicy;
     const stuckBefore = new Date(now.getTime() - stuckAfterMs).toISOString();
     const stuck = sql`${approvalRequests.decidedAt} <= ${stuckBefore}::timestamptz`;
@@ -711,7 +735,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         maxAttempts: sql<number>`coalesce(max(${approvalRequests.signalAttempts}), 0)::int`,
       })
       .from(approvalRequests)
-      .where(this.undeliveredDecisions());
+      .where(workspaceId ? and(this.undeliveredDecisions(), eq(approvalRequests.workspaceId, workspaceId)) : this.undeliveredDecisions());
     const oldest = row?.oldest ? new Date(row.oldest) : null;
     return {
       pending: row?.pending ?? 0,
@@ -727,9 +751,9 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
   }
 
   /** Undelivered decision signals, oldest first, with the summary. Optionally only those needing attention. */
-  async listSignalDeliveries(query: ListSignalDeliveriesQuery): Promise<SignalDeliveryOverviewDto> {
+  async listSignalDeliveries(workspaceId: string, query: ListSignalDeliveriesQuery): Promise<SignalDeliveryOverviewDto> {
     const now = new Date();
-    const conditions: SQL[] = [this.undeliveredDecisions()];
+    const conditions: SQL[] = [this.undeliveredDecisions(), eq(approvalRequests.workspaceId, workspaceId)];
     if (query.attention === 'true') {
       const stuckBefore = new Date(now.getTime() - this.attentionPolicy.stuckAfterMs).toISOString();
       conditions.push(sql`(${approvalRequests.decidedAt} <= ${stuckBefore}::timestamptz
@@ -746,7 +770,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         .limit(query.pageSize)
         .offset(offsetOf(query.page, query.pageSize)),
       this.db.select({ total: count() }).from(approvalRequests).where(where),
-      this.getSignalDeliverySummary(now),
+      this.getSignalDeliverySummary(now, workspaceId),
     ]);
     return { ...toPage(rows.map((r) => this.toPendingDelivery(r, now)), totals[0]?.total ?? 0, query.page, query.pageSize), summary };
   }
@@ -764,13 +788,15 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
   async retrySignalDelivery(approvalId: string, user: AuthUser, ctx: RequestContext): Promise<SignalRetryResultDto> {
     if (!hasPermission(user.role, 'execution:approve')) throw AppError.forbidden();
     const now = new Date();
-    const auditBase = { actor: ctx.actor, targetType: 'approval', targetId: approvalId, requestId: ctx.requestId };
+    const auditBase = { workspaceId: user.workspaceId, actor: ctx.actor, targetType: 'approval', targetId: approvalId, requestId: ctx.requestId };
+    const inWorkspace = and(eq(approvalRequests.id, approvalId), eq(approvalRequests.workspaceId, user.workspaceId));
 
     type Claim =
       | { kind: 'claimed'; signal: DecisionSignal; context: AttemptContext; previousError: SignalDeliveryError | null }
       | { kind: 'done'; result: SignalRetryResultDto };
     const claim = await this.db.transaction(async (tx): Promise<Claim> => {
-      const [row] = await tx.select().from(approvalRequests).where(eq(approvalRequests.id, approvalId)).for('update', { skipLocked: true });
+      // Another workspace's approval is not found (ADR-027).
+      const [row] = await tx.select().from(approvalRequests).where(inWorkspace).for('update', { skipLocked: true });
       const finish = async (
         result: SignalRetryResultDto,
         metadata: Record<string, unknown>,
@@ -782,7 +808,7 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
         return { kind: 'done', result };
       };
       if (!row) {
-        const [exists] = await tx.select({ attempts: approvalRequests.signalAttempts }).from(approvalRequests).where(eq(approvalRequests.id, approvalId));
+        const [exists] = await tx.select({ attempts: approvalRequests.signalAttempts }).from(approvalRequests).where(inWorkspace);
         if (!exists) throw approvalNotFound();
         return finish(retryResult(approvalId, 'in_progress', { attempts: exists.attempts }), { lockedBy: 'another claimer' });
       }
@@ -978,10 +1004,11 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
               or(isNull(approvalRequests.signalLastError), ne(approvalRequests.signalLastError, error)),
             ),
           )
-          .returning({ id: approvalRequests.id });
+          .returning({ id: approvalRequests.id, workspaceId: approvalRequests.workspaceId });
         if (changed && isUnrecoverableSignalError(error)) {
           await this.audit.record(
             {
+              workspaceId: changed.workspaceId,
               actor: null,
               action: 'approval.signal_undeliverable',
               targetType: 'approval',

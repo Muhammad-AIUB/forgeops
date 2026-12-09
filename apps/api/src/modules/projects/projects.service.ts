@@ -8,7 +8,7 @@ import type {
   ProjectDto,
   UpdateProjectRequest,
 } from '@forgeops/contracts';
-import type { ActorRef, RequestContext } from '../../common/auth/auth-user';
+import { workspaceOf, type ActorRef, type RequestContext } from '../../common/auth/auth-user';
 import { DRIZZLE, type Database, type DbOrTx } from '../../common/database/database.module';
 import { AppError } from '../../common/errors/app-error';
 import { offsetOf, toPage } from '../../common/http/pagination';
@@ -59,20 +59,23 @@ export class ProjectsService {
 
   // ---------- Public interface (other modules) ----------
 
-  /** Looks up projects by id. Unknown ids are absent from the map. */
-  async getProjectRefs(ids: readonly (string | null | undefined)[]): Promise<Map<string, ProjectRef>> {
+  /** Looks up projects of one workspace by id (ADR-027). Unknown ids and other workspaces' ids are absent from the map. */
+  async getProjectRefs(workspaceId: string, ids: readonly (string | null | undefined)[]): Promise<Map<string, ProjectRef>> {
     const unique = [...new Set(ids.filter((id): id is string => typeof id === 'string'))];
     if (unique.length === 0) return new Map();
     const rows = await this.db
       .select({ id: projects.id, name: projects.name, archived: projects.archived })
       .from(projects)
-      .where(inArray(projects.id, unique));
+      .where(and(eq(projects.workspaceId, workspaceId), inArray(projects.id, unique)));
     return new Map(rows.map((r) => [r.id, r]));
   }
 
-  /** A project can receive workflows only if it exists and is not archived; otherwise 400 INVALID_PROJECT. */
-  async assertAssignable(id: string): Promise<ProjectRef> {
-    const ref = (await this.getProjectRefs([id])).get(id);
+  /**
+   * A project can receive workflows only if it exists in the same workspace and is not archived; otherwise
+   * 400 INVALID_PROJECT. Another workspace's project is reported exactly like a missing one (ADR-027).
+   */
+  async assertAssignable(workspaceId: string, id: string): Promise<ProjectRef> {
+    const ref = (await this.getProjectRefs(workspaceId, [id])).get(id);
     if (!ref) throw AppError.badRequest('INVALID_PROJECT', 'The selected project does not exist.');
     if (ref.archived) throw AppError.badRequest('INVALID_PROJECT', 'The selected project is archived.');
     return ref;
@@ -80,14 +83,14 @@ export class ProjectsService {
 
   // ---------- HTTP API ----------
 
-  async list(query: ListProjectsQuery): Promise<Page<ProjectDto>> {
-    const filters: SQL[] = [];
+  async list(workspaceId: string, query: ListProjectsQuery): Promise<Page<ProjectDto>> {
+    const filters: SQL[] = [eq(projects.workspaceId, workspaceId)];
     if (query.archived !== 'all') filters.push(eq(projects.archived, query.archived === 'true'));
     if (query.q) {
       const pattern = `%${escapeLike(query.q)}%`;
       filters.push(or(ilike(projects.name, pattern), ilike(projects.slug, pattern))!);
     }
-    const where = filters.length ? and(...filters) : undefined;
+    const where = and(...filters);
     const direction = query.order === 'asc' ? asc : desc;
     const sortColumn =
       query.sort === 'name' ? sql`lower(${projects.name})` : query.sort === 'createdAt' ? projects.createdAt : projects.updatedAt;
@@ -105,27 +108,30 @@ export class ProjectsService {
     return toPage(rows.map(toProjectDto), totals[0]?.value ?? 0, query.page, query.pageSize);
   }
 
-  async get(id: string): Promise<ProjectDto> {
-    return toProjectDto(await this.findOrThrow(this.db, id));
+  async get(workspaceId: string, id: string): Promise<ProjectDto> {
+    return toProjectDto(await this.findOrThrow(this.db, workspaceId, id));
   }
 
   async create(input: CreateProjectInput, ctx: RequestContext): Promise<ProjectDto> {
     const actor = requireActor(ctx);
+    const workspaceId = workspaceOf(ctx);
     return this.db.transaction(async (tx) => {
       const [row] = await tx
         .insert(projects)
         .values({
+          workspaceId,
           name: input.name,
           slug: input.slug,
           description: input.description,
           repository: input.repository,
           createdBy: actor.id,
         })
-        .onConflictDoNothing({ target: projects.slug })
+        .onConflictDoNothing({ target: [projects.workspaceId, projects.slug] })
         .returning();
       if (!row) throw AppError.conflict('SLUG_TAKEN', 'A project with this slug already exists.');
       await this.audit.record(
         {
+          workspaceId,
           actor,
           action: 'project.created',
           targetType: 'project',
@@ -141,8 +147,9 @@ export class ProjectsService {
 
   async update(id: string, input: UpdateProjectRequest, ctx: RequestContext): Promise<ProjectDto> {
     const actor = requireActor(ctx);
+    const workspaceId = workspaceOf(ctx);
     return this.db.transaction(async (tx) => {
-      const current = await this.findOrThrow(tx, id, true);
+      const current = await this.findOrThrow(tx, workspaceId, id, true);
       if (current.archived) throw AppError.conflict('PROJECT_ARCHIVED', 'Archived projects cannot be edited. Restore the project first.');
       const changes: Partial<typeof projects.$inferInsert> = {};
       if (input.name !== undefined) changes.name = input.name;
@@ -156,7 +163,7 @@ export class ProjectsService {
         .where(eq(projects.id, id))
         .returning();
       await this.audit.record(
-        { actor, action: 'project.updated', targetType: 'project', targetId: id, requestId: ctx.requestId, metadata: { fields } },
+        { workspaceId, actor, action: 'project.updated', targetType: 'project', targetId: id, requestId: ctx.requestId, metadata: { fields } },
         tx,
       );
       return toProjectDto(row!);
@@ -175,8 +182,9 @@ export class ProjectsService {
 
   private async setArchived(id: string, archived: boolean, ctx: RequestContext): Promise<ProjectDto> {
     const actor = requireActor(ctx);
+    const workspaceId = workspaceOf(ctx);
     return this.db.transaction(async (tx) => {
-      const current = await this.findOrThrow(tx, id, true);
+      const current = await this.findOrThrow(tx, workspaceId, id, true);
       if (current.archived === archived) return toProjectDto(current);
       const now = new Date();
       const [row] = await tx
@@ -186,6 +194,7 @@ export class ProjectsService {
         .returning();
       await this.audit.record(
         {
+          workspaceId,
           actor,
           action: archived ? 'project.archived' : 'project.restored',
           targetType: 'project',
@@ -199,8 +208,13 @@ export class ProjectsService {
     });
   }
 
-  private async findOrThrow(db: DbOrTx, id: string, forUpdate = false): Promise<ProjectRow> {
-    const query = db.select().from(projects).where(eq(projects.id, id)).limit(1);
+  /** Another workspace's project is reported exactly like a missing one (ADR-027). */
+  private async findOrThrow(db: DbOrTx, workspaceId: string, id: string, forUpdate = false): Promise<ProjectRow> {
+    const query = db
+      .select()
+      .from(projects)
+      .where(and(eq(projects.id, id), eq(projects.workspaceId, workspaceId)))
+      .limit(1);
     const [row] = forUpdate ? await query.for('update') : await query;
     if (!row) throw AppError.notFound('Project', 'PROJECT_NOT_FOUND');
     return row;

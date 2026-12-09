@@ -34,8 +34,12 @@ export class IdentityDirectoryService {
     return (await this.getUserSummaries([id])).get(id) ?? null;
   }
 
-  async listActiveUserIdsByRole(role: Role): Promise<string[]> {
-    const rows = await this.db.select({ id: users.id }).from(users).where(and(eq(users.role, role), eq(users.active, true)));
+  /** Active users with the role in one workspace (ADR-027); never users of another workspace. */
+  async listActiveUserIdsByRole(workspaceId: string, role: Role): Promise<string[]> {
+    const rows = await this.db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.workspaceId, workspaceId), eq(users.role, role), eq(users.active, true)));
     return rows.map((r) => r.id);
   }
 }

@@ -37,6 +37,7 @@ export type RejectionReason = 'unknown' | 'expired' | 'revoked' | 'used' | 'emai
 
 interface InvitationRef {
   id: string;
+  workspaceId: string;
   role: Role;
   status: InvitationStatus;
 }
@@ -126,7 +127,7 @@ export class InvitationAcceptanceService {
 
     // 4. The acceptance transaction.
     // Assigned inside the transaction callback; read after a rollback to describe the rejected attempt.
-    let locked = undefined as { id: string; role: Role } | undefined;
+    let locked = undefined as { id: string; workspaceId: string; role: Role } | undefined;
     let committing = false as boolean;
     try {
       const result = await this.db.transaction(async (tx) => {
@@ -138,18 +139,19 @@ export class InvitationAcceptanceService {
         // 4.1 Lock and verify in one statement, against the database clock. A concurrent accept, revoke or supersede
         // that commits first makes PostgreSQL re-check this WHERE on the new row version and return nothing.
         const [row] = await tx
-          .select({ id: inv.id, email: inv.email, role: inv.role })
+          .select({ id: inv.id, workspaceId: inv.workspaceId, email: inv.email, role: inv.role })
           .from(inv)
           .where(and(eq(inv.tokenHash, tokenHash), isNull(inv.acceptedAt), isNull(inv.revokedAt), sql`${inv.expiresAt} > now()`))
           .for('update');
         if (!row) throw new NotAcceptable();
-        locked = { id: row.id, role: row.role };
+        locked = { id: row.id, workspaceId: row.workspaceId, role: row.role };
 
-        // 4.2 Create the user with the email and role of the locked row, never from the request.
+        // 4.2 Create the user with the workspace, email and role of the locked row, never from the request: the invitee
+        // joins exactly the inviting Owner's workspace (ADR-027).
         const user = await this.members.insertMember(
           tx,
-          { email: row.email, displayName: input.displayName, role: row.role, passwordHash },
-          { actor: null, requestId },
+          { workspaceId: row.workspaceId, email: row.email, displayName: input.displayName, role: row.role, passwordHash },
+          { actor: null, requestId, workspaceId: row.workspaceId },
           'invitation',
         );
 
@@ -164,6 +166,7 @@ export class InvitationAcceptanceService {
         // 4.4 Audit the acceptance in the same transaction.
         await this.audit.record(
           {
+            workspaceId: row.workspaceId,
             actor: { id: user.id, name: user.displayName },
             action: 'member.invitation_accepted',
             targetType: 'invitation',
@@ -206,7 +209,7 @@ export class InvitationAcceptanceService {
 
   private async findRef(tokenHash: string): Promise<InvitationRef | undefined> {
     const [row] = await this.db
-      .select({ id: inv.id, role: inv.role, status: invitationStatusSql })
+      .select({ id: inv.id, workspaceId: inv.workspaceId, role: inv.role, status: invitationStatusSql })
       .from(inv)
       .where(eq(inv.tokenHash, tokenHash))
       .limit(1);
@@ -218,9 +221,15 @@ export class InvitationAcceptanceService {
    * so a rollback cannot erase it. It describes an attempt that changed nothing. A failure to write it is logged and
    * does not replace the rejection the client gets.
    */
-  private async recordRejected(reason: RejectionReason, ref: Pick<InvitationRef, 'id' | 'role'> | undefined, requestId: string | null): Promise<void> {
+  private async recordRejected(
+    reason: RejectionReason,
+    ref: Pick<InvitationRef, 'id' | 'workspaceId' | 'role'> | undefined,
+    requestId: string | null,
+  ): Promise<void> {
     try {
       await this.audit.record({
+        // A matched invitation's workspace sees the attempt; an unknown token belongs to no workspace.
+        workspaceId: ref?.workspaceId ?? null,
         actor: null,
         action: 'member.invitation_rejected',
         targetType: 'invitation',

@@ -10,7 +10,7 @@ import {
 } from '@forgeops/contracts';
 import { TemporalGateway, type ApprovalDecisionSignal } from '../../src/modules/execution/temporal/temporal-gateway';
 import { AppError } from '../../src/common/errors/app-error';
-import type { Session } from '../support/test-app';
+import { TEST_WORKSPACE_ID, type Session } from '../support/test-app';
 
 /** Controllable fake for the Temporal adapter (API-only tests never start Temporal). */
 export class FakeTemporalGateway extends TemporalGateway {
@@ -111,11 +111,13 @@ export interface WorkflowFixture {
 export async function createPublishedWorkflow(
   pool: Pool,
   createdBy: string,
-  options: { steps?: WorkflowStep[]; archived?: boolean; projectId?: string | null; name?: string } = {},
+  options: { steps?: WorkflowStep[]; archived?: boolean; projectId?: string | null; name?: string; workspaceId?: string } = {},
 ): Promise<WorkflowFixture> {
+  // The workflow lives in its creator's workspace unless the test names one (TEST_WORKSPACE_ID for unknown creators).
   const { rows } = await pool.query<{ id: string }>(
-    `insert into workflows (name, project_id, archived, created_by) values ($1, $2, $3, $4) returning id`,
-    [options.name ?? 'Release pipeline', options.projectId ?? null, options.archived ?? false, createdBy],
+    `insert into workflows (name, project_id, archived, created_by, workspace_id)
+     values ($1, $2, $3, $4, coalesce($5::uuid, (select workspace_id from users where id = $4), $6::uuid)) returning id`,
+    [options.name ?? 'Release pipeline', options.projectId ?? null, options.archived ?? false, createdBy, options.workspaceId ?? null, TEST_WORKSPACE_ID],
   );
   const workflowId = rows[0]!.id;
   const versionId = await addVersion(pool, workflowId, createdBy, 'PUBLISHED', options.steps ?? [LOG_STEP, DEPLOY_STEP], 1);

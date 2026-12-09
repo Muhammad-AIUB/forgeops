@@ -7,11 +7,12 @@ import { IS_PUBLIC } from '../../src/common/auth/decorators';
 import { anonymous, createUser, login, resetDatabase, startTestApp, TEST_PASSWORD, type TestContext } from '../support/test-app';
 
 /**
- * ADR-026: there is no unrestricted public registration. An account is created only by an Owner (POST /members) or
- * by accepting a valid invitation. These tests pin the public surface so a new unauthenticated route that could
- * create an account cannot appear unnoticed.
+ * ADR-027 (amends ADR-026): the only public way to create an account is self-service sign-up, which always creates a
+ * new, separate workspace. Joining an existing workspace needs an Owner (POST /members) or a valid invitation. These
+ * tests pin the public surface so a new unauthenticated route that could create or join an account cannot appear
+ * unnoticed.
  */
-describe('ADR-026 — no public sign-up bypass', () => {
+describe('public surface — no way into an existing workspace without an Owner (ADR-026, ADR-027)', () => {
   let ctx: TestContext;
 
   beforeAll(async () => {
@@ -58,18 +59,37 @@ describe('ADR-026 — no public sign-up bypass', () => {
         'POST /auth/invitations/accept',
         'POST /auth/invitations/preview',
         'POST /auth/login',
+        'POST /auth/signup',
       ].sort(),
     );
   });
 
-  it('has no unauthenticated registration endpoint', async () => {
+  it('has no other unauthenticated registration endpoint', async () => {
     const { agent, csrf } = await anonymous(ctx.app);
     const body = { email: 'intruder@example.test', displayName: 'Intruder', password: TEST_PASSWORD, role: 'OWNER', initialPassword: TEST_PASSWORD };
-    for (const path of ['/auth/register', '/auth/signup', '/auth/sign-up', '/register', '/signup', '/users', '/auth/users', '/members', '/members/invitations']) {
+    for (const path of ['/auth/register', '/auth/sign-up', '/register', '/signup', '/users', '/auth/users', '/members', '/members/invitations']) {
       const res = await agent.post(`/api/v1${path}`).set(CSRF_HEADER, csrf).send(body);
       expect([401, 404], `${path} → ${res.status}`).toContain(res.status);
     }
     expect(await userCount()).toBe(2);
+  });
+
+  it('sign-up cannot choose a role or a workspace: it accepts no such fields and always creates a new workspace', async () => {
+    const { agent, csrf } = await anonymous(ctx.app);
+    const base = { email: 'intruder@example.test', displayName: 'Intruder', password: TEST_PASSWORD };
+    const { rows } = await ctx.pool.query<{ workspace_id: string }>(`select workspace_id from users where email = 'owner@example.test'`);
+    const existing = rows[0]!.workspace_id;
+    for (const extra of [{ role: 'OPERATOR' }, { workspaceId: existing }, { workspace_id: existing }, { invitationToken: 'x' }]) {
+      const res = await agent.post('/api/v1/auth/signup').set(CSRF_HEADER, csrf).send({ ...base, ...extra });
+      expect(res.status, JSON.stringify(extra)).toBe(400);
+      expect(res.body.code).toBe('VALIDATION_FAILED');
+    }
+    expect(await userCount()).toBe(2);
+
+    const created = await agent.post('/api/v1/auth/signup').set(CSRF_HEADER, csrf).send(base).expect(201);
+    expect(created.body.workspace.id).not.toBe(existing);
+    const members = await agent.get('/api/v1/members').expect(200);
+    expect((members.body.items as Array<{ email: string }>).map((m) => m.email)).toEqual(['intruder@example.test']);
   });
 
   it('keeps direct member creation Owner-only', async () => {

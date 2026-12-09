@@ -123,6 +123,7 @@ export class ExecutionReconciliationService {
     if (!row) throw executionNotFound();
     if (isTerminalExecutionStatus(row.status)) {
       await this.audit.record({
+        workspaceId: row.workspaceId,
         actor: source.actor ?? null,
         action: 'execution.reconciliation_skipped',
         targetType: 'execution',
@@ -347,6 +348,7 @@ export class ExecutionReconciliationService {
     }
     const current = (await this.store.find(row.id))?.status ?? 'CANCELLED';
     await this.audit.record({
+      workspaceId: row.workspaceId,
       actor: source.actor ?? null,
       action: 'execution.reconciled',
       targetType: 'execution',
@@ -370,6 +372,7 @@ export class ExecutionReconciliationService {
     if (source.source === 'operator' || this.deferAudited.get(row.id) !== reason) {
       this.deferAudited.set(row.id, reason);
       await this.audit.record({
+        workspaceId: row.workspaceId,
         actor: source.actor ?? null,
         action: 'execution.reconciliation_deferred',
         targetType: 'execution',

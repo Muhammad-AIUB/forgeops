@@ -10,9 +10,14 @@ Responsibilities:
 - Access control
 
 Owns:
+- Workspaces (ADR-027)
 - Users
 - Sessions
+- Invitations (ADR-026)
 - Authentication records
+
+Workspaces (ADR-027): every user belongs to one workspace. Other modules
+store `workspace_id` on their rows and filter by the caller's workspace.
 
 Roles (ADR-009):
 - The MVP is multi-user with two roles: Owner and Operator.

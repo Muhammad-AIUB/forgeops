@@ -1,6 +1,6 @@
 import { Controller, Get, Query } from '@nestjs/common';
 import { listAuditEventsQuerySchema, type AuditEventDto, type Page } from '@forgeops/contracts';
-import { RequirePermissions } from '../../common/auth/decorators';
+import { RequirePermissions, WorkspaceId } from '../../common/auth/decorators';
 import { ZodPipe } from '../../common/validation/zod.pipe';
 import { AuditQueryService, type ListAuditEventsQuery } from './audit-query.service';
 
@@ -11,7 +11,7 @@ export class AuditController {
   constructor(private readonly query: AuditQueryService) {}
 
   @Get()
-  list(@Query(new ZodPipe(listAuditEventsQuerySchema)) query: ListAuditEventsQuery): Promise<Page<AuditEventDto>> {
-    return this.query.list(query);
+  list(@WorkspaceId() workspaceId: string, @Query(new ZodPipe(listAuditEventsQuerySchema)) query: ListAuditEventsQuery): Promise<Page<AuditEventDto>> {
+    return this.query.list(workspaceId, query);
   }
 }

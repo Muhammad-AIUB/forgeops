@@ -23,14 +23,15 @@ export class DashboardService {
     private readonly system: SystemService,
   ) {}
 
-  async summary(): Promise<DashboardSummaryDto> {
+  /** Every number is for one workspace only (ADR-027); `health` is the platform status, which holds no workspace data. */
+  async summary(workspaceId: string): Promise<DashboardSummaryDto> {
     const [workflowCounts, byStatus, trend, recentExecutions, recentFailures, pendingApprovals, health] = await Promise.all([
-      this.workflows.countWorkflows(),
-      this.executions.getStatusCounts(),
-      this.executions.getDailyTrend(TREND_DAYS),
-      this.executions.listRecent(RECENT_LIMIT),
-      this.executions.listRecent(RECENT_LIMIT, true),
-      this.approvals.countPending(),
+      this.workflows.countWorkflows(workspaceId),
+      this.executions.getStatusCounts(workspaceId),
+      this.executions.getDailyTrend(workspaceId, TREND_DAYS),
+      this.executions.listRecent(workspaceId, RECENT_LIMIT),
+      this.executions.listRecent(workspaceId, RECENT_LIMIT, true),
+      this.approvals.countPending(workspaceId),
       this.system.health(),
     ]);
     const total = Object.values(byStatus).reduce((a, b) => a + b, 0);

@@ -400,22 +400,22 @@ describe('Features 05/06 — workflow management', () => {
     const draft = await saveDraft(wf.id, VALID);
     const other = await createWorkflow({ name: 'Other' });
 
-    await expect(svc.resolvePublishedVersion(wf.id, v1.id)).resolves.toMatchObject({
+    await expect(svc.resolvePublishedVersion(owner.me.workspace.id, wf.id, v1.id)).resolves.toMatchObject({
       workflowId: wf.id,
       versionId: v1.id,
       versionNumber: 1,
       registryVersion: REGISTRY_VERSION,
       definition: VALID,
     });
-    await expect(svc.resolvePublishedVersion(wf.id, draft.body.id)).rejects.toMatchObject({ code: 'INVALID_WORKFLOW_VERSION' });
-    await expect(svc.resolvePublishedVersion(other.id, v1.id)).rejects.toMatchObject({ code: 'INVALID_WORKFLOW_VERSION' });
-    await expect(svc.resolvePublishedVersion(wf.id, MISSING)).rejects.toMatchObject({ code: 'INVALID_WORKFLOW_VERSION' });
-    await expect(svc.resolvePublishedVersion(MISSING, v1.id)).rejects.toMatchObject({ code: 'WORKFLOW_NOT_FOUND' });
+    await expect(svc.resolvePublishedVersion(owner.me.workspace.id, wf.id, draft.body.id)).rejects.toMatchObject({ code: 'INVALID_WORKFLOW_VERSION' });
+    await expect(svc.resolvePublishedVersion(owner.me.workspace.id, other.id, v1.id)).rejects.toMatchObject({ code: 'INVALID_WORKFLOW_VERSION' });
+    await expect(svc.resolvePublishedVersion(owner.me.workspace.id, wf.id, MISSING)).rejects.toMatchObject({ code: 'INVALID_WORKFLOW_VERSION' });
+    await expect(svc.resolvePublishedVersion(owner.me.workspace.id, MISSING, v1.id)).rejects.toMatchObject({ code: 'WORKFLOW_NOT_FOUND' });
 
     await owner.agent.post(`${BASE}/${wf.id}/archive`).set(CSRF_HEADER, owner.csrf).expect(200);
-    await expect(svc.resolvePublishedVersion(wf.id, v1.id)).rejects.toMatchObject({ code: 'WORKFLOW_ARCHIVED' });
+    await expect(svc.resolvePublishedVersion(owner.me.workspace.id, wf.id, v1.id)).rejects.toMatchObject({ code: 'WORKFLOW_ARCHIVED' });
     expect((await svc.getWorkflowRefs([wf.id])).get(wf.id)).toMatchObject({ archived: true });
-    expect(await svc.countWorkflows()).toEqual({ total: 2, active: 1, archived: 1 });
+    expect(await svc.countWorkflows(owner.me.workspace.id)).toEqual({ total: 2, active: 1, archived: 1 });
   });
 
   // ---------- metadata / archive / duplicate ----------

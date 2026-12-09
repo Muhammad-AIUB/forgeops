@@ -116,6 +116,7 @@ export class InvitationsService {
     const token = randomBytes(32).toString('base64url');
     const tokenHash = hashToken(token);
 
+    const workspaceId = actor.workspaceId;
     const invitation = await this.db.transaction(async (tx) => {
       // 1. The lock comes first, before any other read or lock in this transaction (lock order: advisory → rows).
       await tx.execute(sql`select pg_advisory_xact_lock(${sql.raw(INVITATION_CREATE_LOCK_KEY.toString())}::bigint)`);
@@ -124,15 +125,17 @@ export class InvitationsService {
       const [existing] = await tx.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
       if (existing) throw AppError.conflict(EMAIL_TAKEN, 'A member with this email already exists.');
 
-      // 3. Supersede the open invitation for the email, if any (pending or expired; ADR-026 §2).
+      // 3. Supersede this workspace's open invitation for the email, if any (pending or expired; ADR-026 §2).
+      // Another workspace's invitation for the same email is never touched (ADR-027).
       const superseded = await tx
         .update(inv)
         .set({ revokedAt: sql`now()`, revokedByUserId: actor.id, revokedReason: 'superseded' })
-        .where(and(eq(inv.email, email), isNull(inv.acceptedAt), isNull(inv.revokedAt)))
+        .where(and(eq(inv.workspaceId, workspaceId), eq(inv.email, email), isNull(inv.acceptedAt), isNull(inv.revokedAt)))
         .returning({ id: inv.id, email: inv.email, role: inv.role });
       for (const old of superseded) {
         await this.audit.record(
           {
+            workspaceId,
             actor: ctx.actor,
             action: 'member.invitation_revoked',
             targetType: 'invitation',
@@ -145,8 +148,9 @@ export class InvitationsService {
         );
       }
 
-      // 4. Count PENDING invitations with the database clock. 5. Enforce the cap; throwing rolls back step 3.
-      const [pending] = await tx.select({ n: count() }).from(inv).where(invitationIsPendingSql);
+      // 4. Count this workspace's PENDING invitations with the database clock (the cap is per workspace, ADR-027, so
+      // one workspace cannot use up another's). 5. Enforce the cap; throwing rolls back step 3.
+      const [pending] = await tx.select({ n: count() }).from(inv).where(and(eq(inv.workspaceId, workspaceId), invitationIsPendingSql));
       if ((pending?.n ?? 0) >= maxPending) {
         throw AppError.conflict(INVITATION_LIMIT, `There are already ${maxPending} pending invitations. Revoke one before inviting again.`);
       }
@@ -155,6 +159,7 @@ export class InvitationsService {
       const [created] = await tx
         .insert(inv)
         .values({
+          workspaceId,
           email,
           displayName,
           role,
@@ -165,6 +170,7 @@ export class InvitationsService {
         .returning({ id: inv.id, expiresAt: inv.expiresAt });
       await this.audit.record(
         {
+          workspaceId,
           actor: ctx.actor,
           action: 'member.invitation_created',
           targetType: 'invitation',
@@ -181,8 +187,10 @@ export class InvitationsService {
     return { invitation, token };
   }
 
-  async list(query: ListInvitationsQuery): Promise<Page<InvitationDto>> {
-    const where: SQL | undefined = query.status ? sql`${invitationStatusSql} = ${query.status}` : undefined;
+  async list(workspaceId: string, query: ListInvitationsQuery): Promise<Page<InvitationDto>> {
+    const conditions: SQL[] = [eq(inv.workspaceId, workspaceId)];
+    if (query.status) conditions.push(sql`${invitationStatusSql} = ${query.status}`);
+    const where = and(...conditions);
     const [rows, totals] = await Promise.all([
       this.db
         .select(dtoSelection)
@@ -203,11 +211,13 @@ export class InvitationsService {
    * supersede; the status is evaluated on the locked row version.
    */
   async revoke(id: string, actor: AuthUser, ctx: RequestContext): Promise<InvitationDto> {
+    const workspaceId = actor.workspaceId;
     return this.db.transaction(async (tx) => {
+      // Another workspace's invitation is reported exactly like a missing one (ADR-027).
       const [row] = await tx
         .select({ id: inv.id, email: inv.email, role: inv.role, status: invitationStatusSql })
         .from(inv)
-        .where(eq(inv.id, id))
+        .where(and(eq(inv.id, id), eq(inv.workspaceId, workspaceId)))
         .for('update');
       if (!row) throw AppError.notFound('Invitation');
 
@@ -223,6 +233,7 @@ export class InvitationsService {
         if (updated.length !== 1) throw new Error('Invitation revoke did not update exactly one row');
         await this.audit.record(
           {
+            workspaceId,
             actor: ctx.actor,
             action: 'member.invitation_revoked',
             targetType: 'invitation',
