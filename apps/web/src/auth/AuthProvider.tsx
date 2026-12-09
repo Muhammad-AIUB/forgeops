@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Navigate, useLocation } from 'react-router';
 import type { LoginRequest, MeDto, Permission, SignupRequest } from '@forgeops/contracts';
@@ -57,6 +57,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [qc]);
 
   const me = meQuery.data ?? null;
+
+  // The session cookie is shared by every tab: signing out and in (or signing up) as someone else in another tab
+  // changes who this tab is without a 401 here. Data cached for the previous account or workspace is dropped, so it
+  // is never shown to the new one (ADR-027); mounted queries refetch as the new account.
+  const identity = me ? `${me.id}:${me.workspace.id}` : null;
+  const previousIdentity = useRef(identity);
+  useEffect(() => {
+    const previous = previousIdentity.current;
+    previousIdentity.current = identity;
+    if (previous && identity && previous !== identity) {
+      void qc.resetQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
+    }
+  }, [identity, qc]);
+
   const can = useCallback((p: Permission) => !!me?.permissions.includes(p), [me]);
 
   const login = useCallback(

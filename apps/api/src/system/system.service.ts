@@ -24,12 +24,18 @@ export class SystemService {
     private readonly approvals: ApprovalsService,
   ) {}
 
-  async health(): Promise<SystemHealthDto> {
+  /**
+   * Health as one workspace may see it (ADR-027): the components are shared infrastructure and carry no workspace
+   * data, but approval signal delivery is counted for the caller's workspace only, so neither the counts nor the
+   * overall status reveal another workspace's activity. The platform-wide summary is not served over HTTP; only
+   * the Control Plane Worker reads it.
+   */
+  async health(workspaceId: string): Promise<SystemHealthDto> {
     const [database, orchestration, workerRuntime, signalDelivery] = await Promise.all([
       this.checkDatabase(),
       this.checkOrchestration(),
       this.checkWorkerRuntime(),
-      this.checkApprovalSignalDelivery(),
+      this.checkApprovalSignalDelivery(workspaceId),
     ]);
     const components = [database, ...orchestration, workerRuntime, this.checkRegistry(), signalDelivery];
     return { status: overallHealth(components), components };
@@ -124,10 +130,10 @@ export class SystemService {
    * decision needs operator attention (stuck, repeatedly failing or its workflow is gone), which makes the
    * overall status `degraded`, never `unhealthy`. Decisions still retrying normally are `up`.
    */
-  private async checkApprovalSignalDelivery(): Promise<ComponentHealthDto> {
+  private async checkApprovalSignalDelivery(workspaceId: string): Promise<ComponentHealthDto> {
     const started = Date.now();
     try {
-      const s = await this.approvals.getSignalDeliverySummary();
+      const s = await this.approvals.getSignalDeliverySummary(new Date(), workspaceId);
       const latency = Date.now() - started;
       const oldest = s.oldestPendingAgeSeconds === null ? '' : `; oldest ${formatAge(s.oldestPendingAgeSeconds)}`;
       if (s.attention > 0) {

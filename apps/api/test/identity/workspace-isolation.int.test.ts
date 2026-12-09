@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { CSRF_HEADER, type DashboardSummaryDto, type MeDto } from '@forgeops/contracts';
+import { CSRF_HEADER, type DashboardSummaryDto, type MeDto, type SystemHealthDto } from '@forgeops/contracts';
 import { ApprovalsService } from '../../src/modules/approvals/approvals.service';
 import { ExecutionControlService } from '../../src/modules/execution/execution-control.service';
 import { TemporalGateway } from '../../src/modules/execution/temporal/temporal-gateway';
@@ -171,6 +171,121 @@ describe('workspace isolation (ADR-027)', () => {
     expect(own.workflows.total).toBe(1);
     expect(own.executions.total).toBe(1);
     expect(own.pendingApprovals).toBe(1);
+  });
+
+  /**
+   * The Control Plane Worker has no session: activities, the approval timeout and the periodic sweeps name only an
+   * execution or approval id. The workspace must therefore come from the stored row every time, never from a caller.
+   */
+  it('keeps background processing (activities, timeouts, sweeps) inside the execution’s own workspace', async () => {
+    const workspaceA = ownerA.me.workspace.id;
+    const workspaceB = ownerB.me.workspace.id;
+    // A second Owner in each workspace: the initiator is never asked to decide, so someone else must be notified.
+    const owner2A = (await createUser(ctx.pool, { email: 'owner2-a@example.test', role: 'OWNER' })).id;
+    const owner2B = (await createUser(ctx.pool, { email: 'owner2-b@example.test', role: 'OWNER', workspaceId: workspaceB })).id;
+
+    /** Drives a new execution to WAITING_FOR_APPROVAL exactly as the Control Plane activities do. */
+    const waiting = async (session: Session, name: string): Promise<{ executionId: string; approvalId: string }> => {
+      const wf = await createPublishedWorkflow(ctx.pool, session.me.id, { name });
+      const executionId = await startExecution(session, wf);
+      await control.markRunning(executionId);
+      await control.markStepRunning(executionId, 'log', 1);
+      await control.recordStepResult({ executionId, stepId: 'log', attempt: 1, outcome: 'succeeded', output: { logged: true, length: 5 } });
+      await control.appendLog(executionId, 'log', 'warn', 'Try 1 failed; retrying');
+      const { approvalId } = await approvals.createApprovalRequest({
+        executionId,
+        workflowId: wf.workflowId,
+        workflowName: name,
+        versionNumber: 1,
+        stepId: 'deploy',
+        stepName: 'Deploy',
+        activityType: 'release.simulated-deploy',
+        risk: 'high',
+        simulated: true,
+        stepInputs: { environment: 'staging', version: 'v1.0.0' },
+        requestedBy: session.me.id,
+        expiresAt: new Date(Date.now() + 3_600_000),
+      });
+      // A retried activity must find the same request, not create one elsewhere.
+      await control.markWaitingForApproval(executionId, 'deploy', approvalId);
+      return { executionId, approvalId };
+    };
+    const inA = await waiting(ownerA, 'Secret pipeline 2');
+    const inB = await waiting(ownerB, 'B pipeline');
+
+    // Workspace A's execution times out and is swept; nothing here names a workspace.
+    expect(await approvals.expireApproval(inA.approvalId)).toEqual({ status: 'EXPIRED' });
+    await control.markTimedOut(inA.executionId, { reason: 'The approval timed out.', stepId: 'deploy' });
+    await approvals.cancelPendingForTerminalExecutions();
+    await approvals.redeliverPendingDecisions({ minAgeMs: 0, retryAfterMs: 0 });
+    // The first execution of workspace A (from beforeEach) is cancelled; the interpreter's cleanup then reports it.
+    await post(ownerA, `/executions/${a.executionId}/cancel`).expect(202);
+    await control.markCancelled(a.executionId);
+
+    // Workspace B's execution and approval are untouched.
+    expect((await ownerB.agent.get(`/api/v1/executions/${inB.executionId}`).expect(200)).body.status).toBe('WAITING_FOR_APPROVAL');
+    expect((await ownerB.agent.get(`/api/v1/approvals/${inB.approvalId}`).expect(200)).body.status).toBe('PENDING');
+
+    const n = async (sql: string, params: unknown[] = []): Promise<number> => (await ctx.pool.query<{ n: number }>(sql, params)).rows[0]!.n;
+    // Every row written in the background carries the workspace of its execution.
+    expect(await n(`select count(*)::int as n from approval_requests ar join executions e on e.id = ar.execution_id where ar.workspace_id <> e.workspace_id`)).toBe(0);
+    expect(
+      await n(
+        `select count(*)::int as n from audit_events ev join executions e on e.id::text = ev.target_id
+         where ev.target_type = 'execution' and ev.workspace_id is distinct from e.workspace_id`,
+      ),
+    ).toBe(0);
+    expect(
+      await n(
+        `select count(*)::int as n from audit_events ev join approval_requests ar on ar.id::text = ev.target_id
+         where ev.target_type = 'approval' and ev.workspace_id is distinct from ar.workspace_id`,
+      ),
+    ).toBe(0);
+    expect(await n(`select count(*)::int as n from audit_events where workspace_id = $1 and action in ('execution.timed_out', 'approval.expired')`, [workspaceA])).toBe(2);
+    expect(await n(`select count(*)::int as n from audit_events where workspace_id = $1 and action in ('execution.timed_out', 'approval.expired', 'approval.cancelled')`, [workspaceB])).toBe(0);
+
+    // Notifications go only to members of the workspace that owns the execution or approval they link to.
+    expect(
+      await n(
+        `select count(*)::int as n from notifications nt join users u on u.id = nt.recipient_id
+         left join approval_requests ar on nt.link = '/approvals/' || ar.id
+         left join executions e on nt.link = '/executions/' || e.id
+         where coalesce(ar.workspace_id, e.workspace_id) is distinct from u.workspace_id`,
+      ),
+    ).toBe(0);
+    const recipients = async (link: string): Promise<string[]> =>
+      (await ctx.pool.query<{ recipient_id: string }>(`select recipient_id from notifications where link = $1 order by 1`, [link])).rows.map((r) => r.recipient_id);
+    expect(await recipients(`/approvals/${inA.approvalId}`)).toEqual([owner2A]);
+    expect(await recipients(`/approvals/${inB.approvalId}`)).toEqual([owner2B]);
+    expect(await recipients(`/executions/${inA.executionId}`)).toEqual([a.ownerId]);
+
+    // Neither side sees the other's background events.
+    const auditB = JSON.stringify((await ownerB.agent.get('/api/v1/audit-events?pageSize=100').expect(200)).body);
+    expect(auditB).not.toContain(inA.executionId);
+    expect(auditB).not.toContain(inA.approvalId);
+    const auditA = JSON.stringify((await ownerA.agent.get('/api/v1/audit-events?pageSize=100').expect(200)).body);
+    expect(auditA).toContain(inA.executionId);
+    expect(auditA).not.toContain(inB.executionId);
+    expect(auditA).not.toContain(inB.approvalId);
+  });
+
+  it('does not show another workspace’s undelivered approval decisions in system health', async () => {
+    // Workspace A has a decision that was committed two days ago and never delivered: it needs attention.
+    await ctx.pool.query(
+      `update approval_requests set status = 'APPROVED', decided_by = $2, decided_at = now() - interval '2 days' where id = $1`,
+      [a.approvalId, a.operatorId],
+    );
+    const signalDelivery = async (s: Session) => {
+      const body = (await s.agent.get('/api/v1/system/health').expect(200)).body as SystemHealthDto;
+      return body.components.find((c) => c.name === 'approval-signal-delivery');
+    };
+    expect(await signalDelivery(ownerA)).toMatchObject({ status: 'down' });
+    for (const session of [ownerB, operatorB]) {
+      expect(await signalDelivery(session)).toMatchObject({ status: 'up', detail: 'All committed approval decisions delivered' });
+    }
+    // The platform-wide summary still counts it, for the Control Plane Worker.
+    expect(await approvals.getSignalDeliverySummary()).toMatchObject({ pending: 1, attention: 1 });
+    expect(await approvals.getSignalDeliverySummary(new Date(), ownerB.me.workspace.id)).toMatchObject({ pending: 0, attention: 0 });
   });
 
   it('allows the same project slug in two workspaces', async () => {

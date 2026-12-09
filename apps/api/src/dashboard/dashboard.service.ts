@@ -23,7 +23,7 @@ export class DashboardService {
     private readonly system: SystemService,
   ) {}
 
-  /** Every number is for one workspace only (ADR-027); `health` is the platform status, which holds no workspace data. */
+  /** Every number is for one workspace only (ADR-027); `health` is the status as this workspace sees it. */
   async summary(workspaceId: string): Promise<DashboardSummaryDto> {
     const [workflowCounts, byStatus, trend, recentExecutions, recentFailures, pendingApprovals, health] = await Promise.all([
       this.workflows.countWorkflows(workspaceId),
@@ -32,7 +32,7 @@ export class DashboardService {
       this.executions.listRecent(workspaceId, RECENT_LIMIT),
       this.executions.listRecent(workspaceId, RECENT_LIMIT, true),
       this.approvals.countPending(workspaceId),
-      this.system.health(),
+      this.system.health(workspaceId),
     ]);
     const total = Object.values(byStatus).reduce((a, b) => a + b, 0);
     return {

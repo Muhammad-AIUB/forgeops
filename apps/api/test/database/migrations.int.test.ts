@@ -74,7 +74,8 @@ describe('database migrations', () => {
     const constraints = `select conrelid::regclass::text as table_name, conname, pg_get_constraintdef(oid) as def from pg_constraint
                          where conrelid in ('users'::regclass, 'user_invitations'::regclass, 'workspaces'::regclass) order by 1, 2`;
     const indexes = `select tablename, indexname, indexdef from pg_indexes
-                     where tablename in ('users', 'user_invitations', 'workspaces', 'projects') order by 1, 2`;
+                     where tablename in ('users', 'user_invitations', 'workspaces', 'projects', 'workflows', 'executions', 'approval_requests', 'audit_events')
+                     order by 1, 2`;
     const expected = { constraints: (await reference.query(constraints)).rows, indexes: (await reference.query(indexes)).rows };
     await reference.end();
     const actual = { constraints: (await pool.query(constraints)).rows, indexes: (await pool.query(indexes)).rows };
@@ -83,7 +84,15 @@ describe('database migrations', () => {
       expect.arrayContaining(['users_email_normalized_check', 'user_invitations_email_normalized_check']),
     );
     expect(actual.indexes.map((i: { indexname: string }) => i.indexname)).toEqual(
-      expect.arrayContaining(['user_invitations_open_email_idx', 'user_invitations_invited_by_user_id_idx', 'projects_workspace_slug_uq']),
+      expect.arrayContaining([
+        'user_invitations_open_email_idx',
+        'user_invitations_invited_by_user_id_idx',
+        'projects_workspace_slug_uq',
+        'workflows_workspace_updated_idx',
+        'executions_workspace_created_idx',
+        'approval_requests_workspace_status_idx',
+        'audit_events_workspace_occurred_idx',
+      ]),
     );
   });
 
@@ -404,6 +413,11 @@ describe('ADR-027 workspaces migration on an existing database', () => {
        values (gen_random_uuid(), gen_random_uuid(), 'wf', 1, 's', 'S', 'core.log-message', 'low', true, '{}', $1, now())`,
       [owner],
     );
+    await pool.query(
+      `insert into executions (id, workflow_id, workflow_version_id, version_number, workflow_name, snapshot, status, triggered_by)
+       values (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 1, 'wf', '{}', 'COMPLETED', $1)`,
+      [owner],
+    );
     await pool.query(`insert into audit_events (action, target_type) values ('legacy.event', 'test')`);
     const userColumns = 'id, email, display_name, password_hash, role, active';
     const usersBefore = (await pool.query(`select ${userColumns} from users order by email`)).rows;
@@ -414,7 +428,7 @@ describe('ADR-027 workspaces migration on an existing database', () => {
     const workspaces = (await pool.query<{ id: string; name: string }>(`select id, name from workspaces`)).rows;
     expect(workspaces).toEqual([{ id: expect.any(String), name: 'Default workspace' }]);
     const legacy = workspaces[0]!.id;
-    for (const table of ['users', 'user_invitations', 'projects', 'workflows', 'approval_requests', 'audit_events']) {
+    for (const table of ['users', 'user_invitations', 'projects', 'workflows', 'executions', 'approval_requests', 'audit_events']) {
       const { rows } = await pool.query(`select distinct workspace_id from ${table}`);
       expect(rows, table).toEqual([{ workspace_id: legacy }]);
     }

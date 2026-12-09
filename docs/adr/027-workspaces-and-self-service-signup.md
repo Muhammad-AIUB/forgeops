@@ -42,7 +42,7 @@ Public sign-up is only safe once data is isolated per workspace. Adding sign-up 
 - A resource of another workspace answers exactly like a missing one (`404`), so ids cannot be probed. This includes updates, archive, draft changes, execution start, cancel and reconcile, approval decisions and signal retry, member changes and invitation revoke.
 - Lists, counts, the dashboard and the audit log show only the caller's workspace. The Owner-only invariant ("at least one active Owner") is checked per workspace.
 - The Control Plane Worker keeps using module interfaces; security events it audits carry the execution's workspace.
-- The system health summary (`system:read`) stays platform-wide and shows counts only.
+- The system health summary (`system:read`) reports the shared components (database, Temporal, workers, registry), which hold no workspace data. Its approval signal delivery component counts only the caller's workspace. The platform-wide summary is read only by the Control Plane Worker, never over HTTP.
 
 ### 4. Migration of existing data
 

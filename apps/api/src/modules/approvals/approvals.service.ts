@@ -715,8 +715,8 @@ export class ApprovalsService implements OnModuleInit, BeforeApplicationShutdown
    * Derived from the outbox columns in one query on the partial index of undelivered decisions.
    */
   /**
-   * Without `workspaceId` this is the platform-wide summary used by system health (counts only, no workspace data);
-   * with it, only that workspace's decisions are counted (ADR-027).
+   * With `workspaceId`, only that workspace's decisions are counted (ADR-027): every HTTP caller, system health
+   * included, passes one. Without it this is the platform-wide summary, for the Control Plane Worker only.
    */
   async getSignalDeliverySummary(now = new Date(), workspaceId?: string): Promise<SignalDeliverySummaryDto> {
     const { stuckAfterMs, attentionAttempts } = this.attentionPolicy;
