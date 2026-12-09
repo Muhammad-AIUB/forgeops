@@ -9,6 +9,9 @@ coverage/
 playwright-report/
 test-results/
 
+# macOS Finder metadata
+.DS_Store
+
 # Vercel CLI link and pulled environment files (project ids, pulled env values)
 .vercel/
 
