@@ -168,7 +168,7 @@ export function SignupPage() {
               />
             )}
           </Field>
-          <Field label="Password" error={errors.password} hint="At least 12 characters." required>
+          <Field label="Password" error={errors.password} hint="At least 8 characters." required>
             {(p) => (
               <PasswordInput
                 {...p}

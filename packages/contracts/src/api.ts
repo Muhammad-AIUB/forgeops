@@ -70,7 +70,7 @@ export interface MeDto extends UserDto {
 export const emailSchema = z.string().trim().toLowerCase().email().max(254);
 export const passwordSchema = z
   .string()
-  .min(12, 'Password must be at least 12 characters')
+  .min(8, 'Password must be at least 8 characters')
   .max(256, 'Password must be at most 256 characters');
 export const displayNameSchema = z.string().trim().min(1).max(100);
 

@@ -35,7 +35,7 @@ describe('SignupPage', () => {
     await fill(user, { email: 'not-an-email', password: 'short', confirm: 'different' });
     await user.click(screen.getByRole('button', { name: 'Create account' }));
     expect(screen.getByText('Enter a valid email address.')).toBeInTheDocument();
-    expect(screen.getByText('Password must be at least 12 characters')).toBeInTheDocument();
+    expect(screen.getByText('Password must be at least 8 characters')).toBeInTheDocument();
     expect(screen.getByText('Passwords do not match.')).toBeInTheDocument();
     expect(mock.callsTo('POST', '/auth/signup')).toHaveLength(0);
   });

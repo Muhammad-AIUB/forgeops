@@ -43,7 +43,7 @@ Create `apps/api/.env` from `.env.example` and set a local database password and
 ```
 DATABASE_URL=postgres://forgeops:<local password>@127.0.0.1:5432/forgeops
 BOOTSTRAP_OWNER_EMAIL=owner@forgeops.local
-BOOTSTRAP_OWNER_PASSWORD=<at least 12 characters>
+BOOTSTRAP_OWNER_PASSWORD=<at least 8 characters>
 BOOTSTRAP_OWNER_NAME=Local Owner
 ```
 

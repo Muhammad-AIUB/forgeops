@@ -43,7 +43,7 @@ No variables. The SPA calls the API with relative `/api/v1/...` URLs, so it need
 | `APPROVAL_SIGNAL_STUCK_AFTER_SECONDS` / `APPROVAL_SIGNAL_ATTENTION_ATTEMPTS` | Delivery attention thresholds | No (900 / 5) | Run | `900` / `5` | API, CPW |
 | `APP_VERSION`, `GIT_COMMIT` | Shown by `/system/info` | No | Run | `0.1.0`, commit SHA | API |
 | `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_NAME` | First Owner (seed only) | Seed only | One-off | `owner@example.com` | seed |
-| `BOOTSTRAP_OWNER_PASSWORD` | First Owner password (≥ 12 chars); remove after seeding and change at first login | Seed only | One-off, **Secret** | — | seed |
+| `BOOTSTRAP_OWNER_PASSWORD` | First Owner password (≥ 8 chars); remove after seeding and change at first login | Seed only | One-off, **Secret** | — | seed |
 | `E2E_OPERATOR_PASSWORD` | Test users in E2E | **Never in production** | Dev/test only | — | Playwright |
 
 ### Worker Runtime (`apps/worker-runtime/src/config.ts`)

@@ -105,7 +105,7 @@ function PasswordTab() {
             <Input {...p} type="password" autoComplete="current-password" value={form.currentPassword} onChange={(e) => setForm({ ...form, currentPassword: e.target.value })} />
           )}
         </Field>
-        <Field label="New password" required error={errors.newPassword} hint="At least 12 characters.">
+        <Field label="New password" required error={errors.newPassword} hint="At least 8 characters.">
           {(p) => <Input {...p} type="password" autoComplete="new-password" value={form.newPassword} onChange={(e) => setForm({ ...form, newPassword: e.target.value })} />}
         </Field>
         <Field label="Confirm new password" required error={errors.confirm}>

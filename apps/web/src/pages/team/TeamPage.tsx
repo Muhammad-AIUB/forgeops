@@ -90,7 +90,7 @@ function AddMemberDialog({ open, onClose }: { open: boolean; onClose: () => void
             </Select>
           )}
         </Field>
-        <Field label="Initial password" required error={errors.initialPassword} hint="At least 12 characters.">
+        <Field label="Initial password" required error={errors.initialPassword} hint="At least 8 characters.">
           {(p) => (
             <Input
               {...p}

@@ -295,7 +295,7 @@ export function AcceptInvitationPage() {
                 />
               )}
             </Field>
-            <Field label="Password" required error={errors.password} hint="At least 12 characters.">
+            <Field label="Password" required error={errors.password} hint="At least 8 characters.">
               {(p) => (
                 <PasswordInput
                   {...p}

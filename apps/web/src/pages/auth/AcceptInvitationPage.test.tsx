@@ -137,9 +137,9 @@ describe('AcceptInvitationPage (/invite)', () => {
     expect(screen.getByText('Enter the password again.')).toBeInTheDocument();
 
     await user.type(name, 'New User');
-    await fillForm(user, 'too-short', 'different');
+    await fillForm(user, 'short', 'different');
     await user.click(screen.getByRole('button', { name: 'Create account' }));
-    expect(screen.getByText('Password must be at least 12 characters')).toBeInTheDocument();
+    expect(screen.getByText('Password must be at least 8 characters')).toBeInTheDocument();
     expect(screen.getByText('Passwords do not match.')).toBeInTheDocument();
     expect(mock.callsTo('POST', '/auth/invitations/accept')).toHaveLength(0);
   });
@@ -199,7 +199,7 @@ describe('AcceptInvitationPage (/invite)', () => {
   it.each([
     ['busy (safe to retry)', apiError(503, 'INVITATION_BUSY', 'The invitation could not be processed right now. Try again in a moment.'), /could not be processed right now/],
     ['rate limited', apiError(429, 'RATE_LIMITED', 'Too many requests.'), /Too many attempts with this invitation/],
-    ['server validation', apiError(400, 'VALIDATION_FAILED', 'The request is invalid.', [{ path: 'password', message: 'Password must be at least 12 characters' }]), /Password must be at least 12 characters/],
+    ['server validation', apiError(400, 'VALIDATION_FAILED', 'The request is invalid.', [{ path: 'password', message: 'Password must be at least 8 characters' }]), /Password must be at least 8 characters/],
   ])('accept: %s keeps the form and allows another attempt', async (_label, response, message) => {
     const mock = mockApi({ 'POST /auth/invitations/preview': preview, 'POST /auth/invitations/accept': response });
     openInviteLink();
